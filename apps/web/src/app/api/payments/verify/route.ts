@@ -42,6 +42,10 @@ export async function POST(req: NextRequest) {
 
   const payment = await db.payment.findUnique({
     where: { razorpayOrderId: razorpay_order_id },
+    include: {
+      user: { select: { centreId: true } },
+      centreSubscription: { select: { centreId: true } },
+    },
   });
 
   if (!payment) {
@@ -52,17 +56,33 @@ export async function POST(req: NextRequest) {
   }
 
   // Idempotency: an already SUCCESS payment is never downgraded or re-verified.
+  // The SUCCESS shortcut must verify the caller against the actual payment owner and intended centre.
   if (payment.status === "SUCCESS") {
-    const isOwner =
-      payment.userId === user!.id ||
-      (user!.centreId && user!.role === "CENTRE_ADMIN") ||
-      user!.role === "SUPER_ADMIN";
-
-    if (!isOwner) {
-      return NextResponse.json(
-        { success: false, error: "You are not authorized to access this payment" },
-        { status: 403 }
-      );
+    const isCentre = isCentrePlanKey(payment.planType);
+    if (isCentre) {
+      // Must verify caller against the actual intended centre from trusted DB records
+      const intendedCentreId = payment.centreSubscription?.centreId || payment.user?.centreId;
+      if (user!.role === "CENTRE_ADMIN") {
+        if (!intendedCentreId || user!.centreId !== intendedCentreId) {
+          return NextResponse.json(
+            { success: false, error: "You are not authorized for this centre's payment" },
+            { status: 403 }
+          );
+        }
+      } else if (user!.role !== "SUPER_ADMIN") {
+        return NextResponse.json(
+          { success: false, error: "Only centre administrators can access centre payments" },
+          { status: 403 }
+        );
+      }
+    } else {
+      // Individual student plan: caller must be payment owner or super admin
+      if (user!.role !== "SUPER_ADMIN" && payment.userId !== user!.id) {
+        return NextResponse.json(
+          { success: false, error: "You are not authorized to access this payment" },
+          { status: 403 }
+        );
+      }
     }
 
     return NextResponse.json({
@@ -70,13 +90,6 @@ export async function POST(req: NextRequest) {
       message: "Payment already verified",
       data: { planType: payment.planType },
     });
-  }
-
-  if (payment.status === "FAILED") {
-    return NextResponse.json(
-      { success: false, error: "Payment has failed or expired" },
-      { status: 400 }
-    );
   }
 
   // Verify HMAC signature using constant-time comparison
