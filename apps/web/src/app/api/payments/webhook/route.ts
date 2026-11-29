@@ -42,10 +42,13 @@ export async function POST(req: NextRequest) {
   }
 
   const notes = event.payload?.payment?.entity?.notes ?? {};
+  const effectiveUserId = payment.userId || notes.userId;
+  const effectiveCentreId = notes.centreId || null;
+
   try {
     await fulfillPayment(
       payment.id,
-      { userId: notes.userId, centreId: notes.centreId || null },
+      { userId: effectiveUserId, centreId: effectiveCentreId },
       { razorpayPaymentId }
     );
   } catch (err) {

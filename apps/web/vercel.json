@@ -6,6 +6,10 @@
   "regions": ["bom1"],
   "crons": [
     {
+      "path": "/api/cron/sync-expired-access",
+      "schedule": "0 1 * * *"
+    },
+    {
       "path": "/api/cron/re-engagement",
       "schedule": "30 3 * * *"
     },

@@ -57,6 +57,7 @@ const FILTER_LABELS: Record<ExpiryFilter, string> = {
 function seatStatus(student: Student): "active" | "expiring7" | "expiring30" | "expired" | "none" {
   const seat = student.centreSeats[0];
   if (!seat || seat.status === "CANCELLED") return "none";
+  if (seat.status === "EXPIRED") return "expired";
   const end = new Date(seat.endDate);
   const now = new Date();
   if (end < now) return "expired";
@@ -804,7 +805,7 @@ export default function StudentsPage() {
                           {status === "none" && <Badge variant="secondary">No Seat</Badge>}
                         </td>
                         <td className="py-3 text-sm">
-                          {student.centreSeats[0] && student.centreSeats[0].status === "ACTIVE" ? (
+                          {student.centreSeats[0] && student.centreSeats[0].status === "ACTIVE" && new Date(student.centreSeats[0].endDate) > new Date() ? (
                             <span className={isExpiringSoon ? "font-medium text-amber-600 dark:text-amber-400" : "text-gray-600 dark:text-slate-400"}>
                               {new Date(student.centreSeats[0].endDate).toLocaleDateString("en-IN", { day: "numeric", month: "short", year: "numeric" })}
                             </span>

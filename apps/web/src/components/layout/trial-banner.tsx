@@ -76,7 +76,7 @@ export function TrialBanner() {
               <strong className="font-extrabold">Trial expired.</strong>{" "}
               {access.freeSpeakingScoringsRemaining !== null && (
                 <span className="text-red-800 dark:text-red-300">
-                  You can still practice Speaking (<strong>{access.freeSpeakingScoringsRemaining}</strong> free AI scorings left today).
+                  You can still practice Speaking and Writing (<strong>{access.freeSpeakingScoringsRemaining}</strong> free AI scorings left today).
                 </span>
               )}{" "}
               Unlock all modules from <strong>₹99</strong>.

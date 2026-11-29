@@ -23,7 +23,7 @@ export async function GET(req: NextRequest) {
     }),
     ...(hasPlan && {
       moduleAccess: {
-        some: { isActive: true },
+        some: { isActive: true, expiresAt: { gt: new Date() } },
       },
     }),
   };

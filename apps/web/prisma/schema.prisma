@@ -168,6 +168,8 @@ model User {
 
   // Relations
   studentPlan      StudentPlan?
+  payments         Payment[]
+  paymentAccessGrants PaymentAccessGrant[]
   attempts         Attempt[]
   mockTests        MockTest[]
   vocabProgress    VocabProgress[]
@@ -284,6 +286,9 @@ model ModuleAccess {
   paymentId String?
   payment   Payment? @relation(fields: [paymentId], references: [id])
 
+  // Historical grants associated with this entitlement
+  grants    PaymentAccessGrant[]
+
   createdAt DateTime @default(now())
 
   @@unique([userId, section])
@@ -377,12 +382,17 @@ model Payment {
   method              String?       // "upi", "card", "netbanking"
   createdAt           DateTime      @default(now())
 
+  // Direct user attribution
+  userId              String?
+  user                User?         @relation(fields: [userId], references: [id])
+
   // Polymorphic: either student plan or centre subscription
   studentPlanId       String?
   studentPlan         StudentPlan?       @relation(fields: [studentPlanId], references: [id])
   centreSubscriptionId String?
   centreSubscription  CentreSubscription? @relation(fields: [centreSubscriptionId], references: [id])
   moduleAccesses       ModuleAccess[]
+  accessGrants         PaymentAccessGrant[]
 
   // What was purchased (for module purchases)
   planType             String?       // "MODULE_SPEAKING", "MODULE_WRITING", etc., or "ALL_MODULES"
@@ -392,6 +402,31 @@ model Payment {
   couponCode           String?
 
   @@index([razorpayOrderId])
+  @@index([userId])
+}
+
+// ============================================================================
+// IMMUTABLE PAYMENT ACCESS GRANTS (Historical Audit Log)
+// Tracks each payment's contribution to access extension/creation.
+// Preserves complete audit trail even across multiple renewals.
+// Exactly one access grant per payment (idempotent, concurrency-safe).
+// ============================================================================
+model PaymentAccessGrant {
+  id             String           @id @default(cuid())
+  paymentId      String           @unique
+  payment        Payment          @relation(fields: [paymentId], references: [id], onDelete: Cascade)
+  userId         String
+  user           User             @relation(fields: [userId], references: [id], onDelete: Cascade)
+  moduleAccessId String?
+  moduleAccess   ModuleAccess?    @relation(fields: [moduleAccessId], references: [id], onDelete: SetNull)
+  section        QuestionSection?
+  daysGranted    Int
+  previousExpiry DateTime?
+  newExpiry      DateTime
+  createdAt      DateTime         @default(now())
+
+  @@index([userId])
+  @@index([moduleAccessId])
 }
 
 model Coupon {

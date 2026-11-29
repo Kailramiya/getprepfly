@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { requireAuth } from "@/lib/auth-utils";
 import { db } from "@/lib/db";
 import { enforceRateLimit, reserveAiCall } from "@/lib/rate-limit";
-import { canAccessQuestion } from "@/lib/access";
+import { canAccessQuestion, reserveFreeAiScoringSlot } from "@/lib/access";
 import { recordAiUsage } from "@/lib/ai-pricing";
 
 export const maxDuration = 60;
@@ -47,8 +47,27 @@ export async function POST(req: NextRequest) {
     );
   }
 
+  // Enforce unified daily AI scoring limit for free users (combined across Speaking and Writing)
+  const quota = await reserveFreeAiScoringSlot(user!.id, questionId, "WRITING");
+  if (!quota.allowed) {
+    return NextResponse.json(
+      {
+        success: false,
+        error: `Daily limit reached. You get ${quota.limit} free AI scorings per day across Speaking and Writing. Upgrade to unlock unlimited scoring.`,
+        limitReached: true,
+        limit: quota.limit,
+        used: quota.used,
+        remaining: quota.remaining,
+      },
+      { status: 403 }
+    );
+  }
+
   const spend = user!.role === "SUPER_ADMIN" ? null : await reserveAiCall(user!.id);
-  if (spend && !spend.ok) return spend.response;
+  if (spend && !spend.ok) {
+    await quota.release();
+    return spend.response;
+  }
 
   try {
     // Type and prompt come from the DB question, not the client, so a caller can't
@@ -64,23 +83,21 @@ export async function POST(req: NextRequest) {
     const maxWords = question.type === "WRITE_ESSAY" ? (c.maxWords || 300) : undefined;
     const scores = await scoreWriting(responseText.slice(0, MAX_RESPONSE_CHARS), question.type, questionPrompt, minWords, maxWords, user!.id);
 
-    // Save attempt + compute percentile in parallel (same two-COUNT approach as
-    // the objective score route) — the client used to make a second round trip
-    // to GET /api/questions/:id/percentile just to get this number.
+    // Step 3: Finalize attempt (verifies reservation is still valid and not expired) + compute percentile
     const scored = { questionId, overallScore: { not: null } };
+    const attemptData = {
+      userId: user!.id,
+      questionId,
+      responseText,
+      scores,
+      rawPointsEarned: scores.rawPointsEarned,
+      maxPointsPossible: scores.maxPointsPossible,
+      overallScore: scores.overall,
+      feedback: scores.feedback,
+    };
+
     const [attempt, total, below] = await Promise.all([
-      db.attempt.create({
-        data: {
-          userId: user!.id,
-          questionId,
-          responseText,
-          scores,
-          rawPointsEarned: scores.rawPointsEarned,
-          maxPointsPossible: scores.maxPointsPossible,
-          overallScore: scores.overall,
-          feedback: scores.feedback,
-        },
-      }),
+      quota.finalizeAttempt(attemptData),
       db.attempt.count({ where: scored }),
       db.attempt.count({ where: { ...scored, overallScore: { lt: scores.overall } } }),
     ]);
@@ -90,8 +107,19 @@ export async function POST(req: NextRequest) {
       success: true,
       data: { scores, attemptId: attempt.id, percentile },
     });
-  } catch (err) {
+  } catch (err: any) {
+    await quota.release();
     await spend?.release();
+    if (err?.message === "RESERVATION_EXPIRED") {
+      return NextResponse.json(
+        {
+          success: false,
+          error: "Your scoring reservation timed out. Please try your attempt again.",
+          code: "RESERVATION_EXPIRED",
+        },
+        { status: 408 }
+      );
+    }
     console.error("Writing scoring error:", err);
     return NextResponse.json(
       { success: false, error: "Failed to score your response" },

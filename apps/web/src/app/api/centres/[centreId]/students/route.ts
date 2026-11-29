@@ -56,6 +56,13 @@ export async function GET(
         isActive: true,
         createdAt: true,
         studentPlan: { select: { planType: true, status: true } },
+        moduleAccess: {
+          where: {
+            isActive: true,
+            expiresAt: { gt: new Date() },
+          },
+          select: { section: true, isActive: true, expiresAt: true },
+        },
         batchMemberships: {
           include: { batch: { select: { id: true, name: true } } },
         },
@@ -76,7 +83,33 @@ export async function GET(
     db.user.count({ where: { ...centreWhere, attempts: { some: {} } } }),
     db.attempt.count({ where: { user: centreWhere } }),
     db.mockTest.count({ where: { user: centreWhere } }),
-    db.user.count({ where: { ...centreWhere, studentPlan: { planType: { not: "FREE" } } } }),
+    db.user.count({
+      where: {
+        ...centreWhere,
+        OR: [
+          {
+            centreSeats: {
+              some: {
+                centreId: params.centreId,
+                status: "ACTIVE",
+                endDate: { gt: new Date() },
+              },
+            },
+          },
+          {
+            moduleAccess: {
+              some: {
+                isActive: true,
+                expiresAt: { gt: new Date() },
+              },
+            },
+          },
+          {
+            studentPlan: { planType: { not: "FREE" } },
+          },
+        ],
+      },
+    }),
     // A plain AVG over individual attempt rows is already attempt-weighted
     // by construction — no need to average per-type averages and recombine.
     db.attempt.aggregate({ where: { user: centreWhere, overallScore: { not: null } }, _avg: { overallScore: true } }),

@@ -1,9 +1,23 @@
 "use client";
 
 import { useSession } from "next-auth/react";
+import { useAccess } from "./use-access";
 
 export function useAuth() {
   const { data: session, status, update } = useSession();
+  const {
+    access,
+    loading: accessLoading,
+    refresh: refreshAccess,
+    isPremium: accessIsPremium,
+    hasAccess,
+    hasModuleAccess,
+    hasAllAccess,
+    isTrial,
+    trialExpired,
+  } = useAccess();
+
+  const isSuperAdmin = session?.user?.role === "SUPER_ADMIN";
 
   return {
     user: session?.user
@@ -19,18 +33,22 @@ export function useAuth() {
           planType: session.user.planType,
         }
       : null,
-    isLoading: status === "loading",
+    isLoading: status === "loading" || accessLoading,
     isAuthenticated: status === "authenticated",
     isStudent: session?.user?.role === "STUDENT",
     isTeacher: session?.user?.role === "TEACHER",
     isCentreAdmin: session?.user?.role === "CENTRE_ADMIN",
-    isSuperAdmin: session?.user?.role === "SUPER_ADMIN",
-    // Rough client-side hint only. The authoritative entitlement check is the
-    // server's getUserAccess (exposed via GET /api/access/me) — gate features on
-    // that, not on this flag.
-    isPremium:
-      session?.user?.role === "SUPER_ADMIN" ||
-      (!!session?.user?.planType && session.user.planType !== "FREE"),
+    isSuperAdmin,
+    // Authoritative entitlement check based on real-time /api/access/me (ModuleAccess & Centre entitlement)
+    // instead of the legacy StudentPlan.planType.
+    isPremium: isSuperAdmin || accessIsPremium,
+    access,
+    hasAccess,
+    hasModuleAccess,
+    hasAllAccess: isSuperAdmin || hasAllAccess,
+    isTrial,
+    trialExpired,
+    refreshAccess,
     updateSession: update,
   };
 }
