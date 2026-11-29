@@ -76,17 +76,16 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ success: false, error: "Invalid plan type on payment record" }, { status: 400 });
   }
 
-  // Grant access to whoever actually created this order (the notes Razorpay
-  // stored and returns back, unforgeable by the client), not to whoever
-  // happens to be logged in right now. Payment has no userId column of its
-  // own — notes are the only authoritative record of who this order
-  // belongs to. The webhook already does this correctly; this path (the
-  // one the browser calls immediately on checkout success, and the one
-  // that normally wins the race against the webhook) was trusting the
-  // session instead, which would misassign paid access whenever the
-  // logged-in session differs from who the order was created for.
+  // Determine order ownership:
+  // 1. First priority: the payment record itself if it already has userId attached.
+  // 2. Second priority: the Razorpay order notes (authoritative metadata stored at gateway).
+  // 3. Fallback: current authenticated session user (with order ownership check).
   const keyId = process.env.RAZORPAY_KEY_ID;
-  let orderOwner: { userId: string; centreId: string | null } = { userId: user!.id, centreId: user!.centreId ?? null };
+  let orderOwner: { userId: string; centreId: string | null } = {
+    userId: payment.userId || user!.id,
+    centreId: user!.centreId ?? null,
+  };
+
   if (keyId) {
     try {
       const orderRes = await fetch(`https://api.razorpay.com/v1/orders/${razorpay_order_id}`, {
@@ -99,7 +98,7 @@ export async function POST(req: NextRequest) {
         }
       }
     } catch (err) {
-      console.error("Could not fetch Razorpay order notes, falling back to session user", err);
+      console.error("Could not fetch Razorpay order notes, falling back to payment/session user", err);
     }
   }
 

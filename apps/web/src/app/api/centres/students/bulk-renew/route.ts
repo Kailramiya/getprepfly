@@ -30,31 +30,34 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ success: false, error: "No valid students found" }, { status: 404 });
   }
 
-  // Check seat cap (count how many are genuinely new — no active seat)
-  const sub = await db.centreSubscription.findFirst({
-    where: { centreId, status: "ACTIVE" },
-    orderBy: { createdAt: "desc" },
-    select: { maxStudents: true },
-  });
-
   // Check-then-grant-all runs inside one locked transaction — see
   // withCentreSeatLock's doc comment. Without this, a concurrent
   // invite/import/renew request for the same centre could grant seats
   // between this check and the loop below, letting the combined total
   // exceed maxStudents.
   const outcome = await withCentreSeatLock(centreId, async (tx) => {
+    const sub = await tx.centreSubscription.findFirst({
+      where: { centreId, status: "ACTIVE" },
+      orderBy: { createdAt: "desc" },
+      select: { maxStudents: true },
+    });
     if (sub && sub.maxStudents !== -1) {
       const activeSeats = await getCentreActiveSeats(centreId, tx);
-      // Count students without an active seat (they'd consume a new slot)
+      // Count students without an active unexpired seat (they'd consume a new slot)
       const seats = await tx.centreStudentSeat.findMany({
-        where: { centreId, userId: { in: students.map(s => s.id) }, status: "ACTIVE" },
+        where: {
+          centreId,
+          userId: { in: students.map(s => s.id) },
+          status: "ACTIVE",
+          endDate: { gt: new Date() },
+        },
         select: { userId: true },
       });
       const existingSeats = new Set(seats.map(s => s.userId));
 
       const newSlots = students.filter(s => !existingSeats.has(s.id)).length;
       if (activeSeats + newSlots > sub.maxStudents) {
-        return { ok: false as const };
+        return { ok: false as const, maxStudents: sub.maxStudents };
       }
     }
 
@@ -72,9 +75,11 @@ export async function POST(req: NextRequest) {
   });
 
   if (!outcome.ok) {
+    const limit = (outcome as any).maxStudents ?? "";
+    const limitText = limit ? ` (${limit} max)` : "";
     return NextResponse.json({
       success: false,
-      error: `Seat limit would be exceeded (${sub!.maxStudents} max). Remove inactive students or upgrade your plan.`,
+      error: `Seat limit would be exceeded${limitText}. Remove inactive students or upgrade your plan.`,
     }, { status: 403 });
   }
 

@@ -32,6 +32,8 @@ yarn-debug.log*
 # ide
 .vscode/
 .idea/
+.claude/*
+!.claude/launch.json
 
 # vercel
 .vercel

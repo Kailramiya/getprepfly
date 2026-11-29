@@ -109,15 +109,15 @@ export default function PricingPage() {
       import("@/hooks/use-access").then(m => m.getSharedAccess()),
       fetch("/api/pricing").then(r => r.json()),
     ]).then(([accessData, priceData]) => {
-      if (accessData.success) {
-        setAccess(accessData.data);
-      } else if (accessData.error && accessData.error !== "Unauthorized") {
-        setError(accessData.error);
+      if (accessData && (accessData as any).success) {
+        setAccess((accessData as any).data);
+      } else if (accessData && (accessData as any).error && (accessData as any).error !== "Unauthorized") {
+        setError((accessData as any).error);
       }
 
-      if (priceData.success) {
+      if (priceData && priceData.success) {
         setLivePrices(priceData.data);
-      } else if (priceData.error) {
+      } else if (priceData && priceData.error) {
         setError(priceData.error);
       }
     }).catch(err => {

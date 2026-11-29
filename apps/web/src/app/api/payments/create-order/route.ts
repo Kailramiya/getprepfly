@@ -76,7 +76,14 @@ export async function POST(req: NextRequest) {
   // If the price is exactly 0, completely bypass Razorpay and instantly grant access
   if (finalPrice === 0) {
     const payment = await db.payment.create({
-      data: { amount: 0, status: "SUCCESS", planType, couponCode: appliedCoupon, method: "free" },
+      data: {
+        userId: user!.id,
+        amount: 0,
+        status: "SUCCESS",
+        planType,
+        couponCode: appliedCoupon,
+        method: "free",
+      },
     });
 
     if (appliedCoupon) {
@@ -139,7 +146,14 @@ export async function POST(req: NextRequest) {
     }
 
     await db.payment.create({
-      data: { amount: finalPrice, status: "PENDING", razorpayOrderId: order.id, planType, couponCode: appliedCoupon },
+      data: {
+        userId: user!.id,
+        amount: finalPrice,
+        status: "PENDING",
+        razorpayOrderId: order.id,
+        planType,
+        couponCode: appliedCoupon,
+      },
     });
 
     return NextResponse.json({

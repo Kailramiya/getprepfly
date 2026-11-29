@@ -182,9 +182,24 @@ export default function AdminAnalyticsPage() {
                     <div className="flex items-center gap-4 text-xs font-bold tracking-wide text-muted-foreground uppercase">
                       <span>{student._count.attempts} practice</span>
                       <span>{student._count.mockTests} tests</span>
-                      <Badge variant={student.studentPlan?.planType === "FREE" ? "secondary" : "success"}>
-                        {student.studentPlan?.planType || "FREE"}
-                      </Badge>
+                      {(() => {
+                        const hasSeat = student.centreSeats?.some((s: any) => s.status === "ACTIVE" && new Date(s.endDate) > new Date());
+                        const hasAllAccess = student.moduleAccess?.some((m: any) => m.section === null);
+                        const modules = student.moduleAccess?.map((m: any) => m.section).filter(Boolean);
+                        const isVip = hasSeat || hasAllAccess || (modules && modules.length > 0) || (student.studentPlan?.planType && student.studentPlan.planType !== "FREE");
+                        
+                        let label = "FREE";
+                        if (hasSeat) label = "SEAT ACTIVE";
+                        else if (hasAllAccess) label = "ALL MODULES";
+                        else if (modules && modules.length > 0) label = modules.join(", ");
+                        else if (student.studentPlan?.planType && student.studentPlan.planType !== "FREE") label = student.studentPlan.planType;
+
+                        return (
+                          <Badge variant={isVip ? "success" : "secondary"}>
+                            {label}
+                          </Badge>
+                        );
+                      })()}
                     </div>
                   </div>
                 ))}

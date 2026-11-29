@@ -50,9 +50,9 @@ export async function GET(
   const rows = students.map(s => {
     const seat = seatMap[s.email];
     const seatStatus = seat
-      ? (seat.status === "CANCELLED" ? "Cancelled" : new Date(seat.endDate) < new Date() ? "Expired" : "Active")
+      ? (seat.status === "CANCELLED" ? "Cancelled" : seat.status === "EXPIRED" || new Date(seat.endDate) <= new Date() ? "Expired" : "Active")
       : "No Seat";
-    const expiry = seat && seat.status === "ACTIVE" && new Date(seat.endDate) >= new Date()
+    const expiry = seat && seat.status === "ACTIVE" && new Date(seat.endDate) > new Date()
       ? new Date(seat.endDate).toLocaleDateString("en-IN")
       : "";
     const batches = s.batchMemberships.map(m => m.batch.name).join("; ");

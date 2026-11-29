@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { requireAuth } from "@/lib/auth-utils";
 import { db } from "@/lib/db";
-import { getUserAccess, canAccessQuestion, FREE_DAILY_SPEAKING_SCORINGS } from "@/lib/access";
+import { getUserAccess, canAccessQuestion, reserveFreeAiScoringSlot, FREE_DAILY_AI_SCORINGS } from "@/lib/access";
 import { enforceRateLimit, isRateLimited, reserveAiCall } from "@/lib/rate-limit";
 import { diffWords, diffStats, toWords, UNCLEAR_MATCH_RATIO } from "@/lib/word-diff";
 import { recordAiUsage } from "@/lib/ai-pricing";
@@ -47,23 +47,27 @@ export async function POST(req: NextRequest) {
   const expectedText: string =
     (questionType === "ANSWER_SHORT_QUESTION" ? qContent.correctText : undefined) || qContent.text || "";
 
-  // Enforce daily AI scoring limit for non-premium, post-trial users
-  const access = await getUserAccess(user!.id);
-  const hasUnlimitedScoring = access.hasAllAccess || access.isTrial;
-  if (!hasUnlimitedScoring && access.freeSpeakingScoringsRemaining <= 0) {
+  // Enforce unified daily AI scoring limit for free users (combined across Speaking and Writing)
+  const quota = await reserveFreeAiScoringSlot(user!.id, questionId, "SPEAKING");
+  if (!quota.allowed) {
     return NextResponse.json(
       {
         success: false,
-        error: `Daily limit reached. You get ${FREE_DAILY_SPEAKING_SCORINGS} free AI scorings per day. Upgrade to unlock unlimited scoring.`,
+        error: `Daily limit reached. You get ${quota.limit} free AI scorings per day across Speaking and Writing. Upgrade to unlock unlimited scoring.`,
         limitReached: true,
-        limit: FREE_DAILY_SPEAKING_SCORINGS,
+        limit: quota.limit,
+        used: quota.used,
+        remaining: quota.remaining,
       },
       { status: 403 }
     );
   }
 
   const spend = user!.role === "SUPER_ADMIN" ? null : await reserveAiCall(user!.id);
-  if (spend && !spend.ok) return spend.response;
+  if (spend && !spend.ok) {
+    await quota.release();
+    return spend.response;
+  }
 
   try {
     // Step 1: Transcribe audio using OpenAI Whisper (verbose_json)
@@ -78,6 +82,7 @@ export async function POST(req: NextRequest) {
     if ((questionType === "READ_ALOUD" || questionType === "REPEAT_SENTENCE") && expectedWords.length > 0) {
       const stats = diffStats(diffWords(expectedWords, toWords(transcriptionText)));
       if (stats.ratio < UNCLEAR_MATCH_RATIO) {
+        await quota.release();
         if (spend && !(await isRateLimited("unclear", user!.id))) await spend.release();
         return NextResponse.json(
           {
@@ -93,23 +98,21 @@ export async function POST(req: NextRequest) {
     // Step 2: Score using programmatic methods + GPT for content
     const scores = await scoreSpeaking(transcriptionObj, expectedText, questionType, user!.id);
 
-    // Step 3: Save attempt + compute percentile in parallel (same two-COUNT
-    // approach as the objective score route) — the client used to make a
-    // second round trip to GET /api/questions/:id/percentile for this.
+    // Step 3: Finalize attempt (verifies reservation is still valid and not expired) + compute percentile
     const scored = { questionId, overallScore: { not: null } };
+    const attemptData = {
+      userId: user!.id,
+      questionId,
+      responseText: transcriptionText,
+      scores,
+      rawPointsEarned: scores.rawPointsEarned,
+      maxPointsPossible: scores.maxPointsPossible,
+      overallScore: scores.overall,
+      feedback: scores.feedback,
+    };
+
     const [attempt, total, below] = await Promise.all([
-      db.attempt.create({
-        data: {
-          userId: user!.id,
-          questionId,
-          responseText: transcriptionText,
-          scores,
-          rawPointsEarned: scores.rawPointsEarned,
-          maxPointsPossible: scores.maxPointsPossible,
-          overallScore: scores.overall,
-          feedback: scores.feedback,
-        },
-      }),
+      quota.finalizeAttempt(attemptData),
       db.attempt.count({ where: scored }),
       db.attempt.count({ where: { ...scored, overallScore: { lt: scores.overall } } }),
     ]);
@@ -124,8 +127,19 @@ export async function POST(req: NextRequest) {
         percentile,
       },
     });
-  } catch (err) {
+  } catch (err: any) {
+    await quota.release();
     await spend?.release();
+    if (err?.message === "RESERVATION_EXPIRED") {
+      return NextResponse.json(
+        {
+          success: false,
+          error: "Your scoring reservation timed out. Please try your attempt again.",
+          code: "RESERVATION_EXPIRED",
+        },
+        { status: 408 }
+      );
+    }
     console.error("Speaking scoring error:", err);
     return NextResponse.json(
       { success: false, error: "Failed to score your response. Please try again." },

@@ -22,6 +22,11 @@ export async function GET() {
       trialEndsAt: access.trialEndsAt,
       trialExpired: access.trialExpired,
       canPracticeSpeaking: access.canPracticeSpeaking,
+      freeAiScoringsUsedToday: access.freeAiScoringsUsedToday,
+      freeAiScoringsRemaining: isFinite(access.freeAiScoringsRemaining)
+        ? access.freeAiScoringsRemaining
+        : null, // null = unlimited
+      // Legacy backward-compatibility aliases
       freeSpeakingScoringsUsedToday: access.freeSpeakingScoringsUsedToday,
       freeSpeakingScoringsRemaining: isFinite(access.freeSpeakingScoringsRemaining)
         ? access.freeSpeakingScoringsRemaining

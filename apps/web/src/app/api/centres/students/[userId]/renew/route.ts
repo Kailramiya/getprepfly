@@ -23,22 +23,26 @@ export async function POST(_req: NextRequest, { params }: { params: { userId: st
   // Check-then-grant inside one locked transaction — see withCentreSeatLock's
   // doc comment. A concurrent invite/import/renew for this centre could
   // otherwise interleave between the check and the grant below.
-  const latestSub = await db.centreSubscription.findFirst({ where: { centreId, status: "ACTIVE" }, orderBy: { createdAt: "desc" } });
   const result = await withCentreSeatLock(centreId, async (tx) => {
-    // Check seat limit for new seats (cancelled students re-added count as new)
+    const latestSub = await tx.centreSubscription.findFirst({
+      where: { centreId, status: "ACTIVE" },
+      orderBy: { createdAt: "desc" },
+    });
+    // Check seat limit for new seats (cancelled or expired students re-added count as new active seats)
     const seat = await tx.centreStudentSeat.findUnique({ where: { centreId_userId: { centreId, userId: params.userId } } });
-    const isNew = !seat || seat.status === "CANCELLED";
+    const isNew = !seat || seat.status === "CANCELLED" || seat.status === "EXPIRED" || new Date(seat.endDate) <= new Date();
     // -1 maxStudents means unlimited — skip seat limit check
     if (isNew && latestSub && latestSub.maxStudents !== -1) {
       const activeSeats = await getCentreActiveSeats(centreId, tx);
-      if (activeSeats >= latestSub.maxStudents) return { ok: false as const };
+      if (activeSeats >= latestSub.maxStudents) return { ok: false as const, maxStudents: latestSub.maxStudents };
     }
     await grantCentreSeat(centreId, params.userId, tx);
     return { ok: true as const };
   });
 
   if (!result.ok) {
-    return NextResponse.json({ success: false, error: `Seat limit reached (${latestSub!.maxStudents}). Upgrade your plan to add more students.` }, { status: 403 });
+    const limit = (result as any).maxStudents ?? 0;
+    return NextResponse.json({ success: false, error: `Seat limit reached (${limit}). Upgrade your plan to add more students.` }, { status: 403 });
   }
 
   return NextResponse.json({ success: true, data: { message: `${student.name}'s access renewed for 1 month (30 days).` } });
