@@ -1,23 +1,28 @@
 import { NextRequest, NextResponse } from "next/server";
-import crypto from "crypto";
 import { requireAuth } from "@/lib/auth-utils";
 import { db } from "@/lib/db";
 import { MODULE_PRICING, CENTRE_PLANS, fulfillPayment, isCentrePlanKey } from "@/lib/access";
+import {
+  verifyPaymentSignature,
+  verifyAndValidatePaymentDetails,
+} from "@/lib/razorpay-verification";
 
-function safeEqual(a: string, b: unknown): boolean {
-  if (typeof b !== "string") return false;
-  const x = Buffer.from(a);
-  const y = Buffer.from(b);
-  return x.length === y.length && crypto.timingSafeEqual(x, y);
-}
-
-// POST /api/payments/verify — verify Razorpay signature and grant module access
+// POST /api/payments/verify — hardened Razorpay payment verification
 export async function POST(req: NextRequest) {
   const { user, error } = await requireAuth();
   if (error) return error;
 
-  const body = await req.json();
-  const { razorpay_order_id, razorpay_payment_id, razorpay_signature } = body;
+  let body: any;
+  try {
+    body = await req.json();
+  } catch {
+    return NextResponse.json(
+      { success: false, error: "Invalid JSON payload" },
+      { status: 400 }
+    );
+  }
+
+  const { razorpay_order_id, razorpay_payment_id, razorpay_signature } = body || {};
 
   if (!razorpay_order_id || !razorpay_payment_id || !razorpay_signature) {
     return NextResponse.json(
@@ -26,29 +31,12 @@ export async function POST(req: NextRequest) {
     );
   }
 
+  const keyId = process.env.RAZORPAY_KEY_ID;
   const keySecret = process.env.RAZORPAY_KEY_SECRET;
-  if (!keySecret) {
+  if (!keyId || !keySecret) {
     return NextResponse.json(
       { success: false, error: "Payment gateway not configured" },
       { status: 500 }
-    );
-  }
-
-  // Verify signature
-  const expectedSignature = crypto
-    .createHmac("sha256", keySecret)
-    .update(`${razorpay_order_id}|${razorpay_payment_id}`)
-    .digest("hex");
-
-  if (!safeEqual(expectedSignature, razorpay_signature)) {
-    await db.payment.updateMany({
-      // PENDING only: a forged call must not be able to downgrade a completed payment.
-      where: { razorpayOrderId: razorpay_order_id, status: "PENDING" },
-      data: { status: "FAILED" },
-    });
-    return NextResponse.json(
-      { success: false, error: "Invalid signature — payment verification failed" },
-      { status: 400 }
     );
   }
 
@@ -63,7 +51,20 @@ export async function POST(req: NextRequest) {
     );
   }
 
+  // Idempotency: an already SUCCESS payment is never downgraded or re-verified.
   if (payment.status === "SUCCESS") {
+    const isOwner =
+      payment.userId === user!.id ||
+      (user!.centreId && user!.role === "CENTRE_ADMIN") ||
+      user!.role === "SUPER_ADMIN";
+
+    if (!isOwner) {
+      return NextResponse.json(
+        { success: false, error: "You are not authorized to access this payment" },
+        { status: 403 }
+      );
+    }
+
     return NextResponse.json({
       success: true,
       message: "Payment already verified",
@@ -71,65 +72,89 @@ export async function POST(req: NextRequest) {
     });
   }
 
+  if (payment.status === "FAILED") {
+    return NextResponse.json(
+      { success: false, error: "Payment has failed or expired" },
+      { status: 400 }
+    );
+  }
+
+  // Verify HMAC signature using constant-time comparison
+  const isSignatureValid = verifyPaymentSignature(
+    razorpay_order_id,
+    razorpay_payment_id,
+    razorpay_signature,
+    keySecret
+  );
+
+  if (!isSignatureValid) {
+    // SECURITY: Do NOT mark payment as FAILED! Return error without modifying payment status.
+    // This prevents Denial of Service attacks where an attacker invalidates a victim's pending payment.
+    return NextResponse.json(
+      { success: false, error: "Invalid signature — payment verification failed" },
+      { status: 400 }
+    );
+  }
+
+  // Gateway API verification: status, captured, amount, currency, notes, ownership
+  const validation = await verifyAndValidatePaymentDetails({
+    payment,
+    submittedPaymentId: razorpay_payment_id,
+    submittedOrderId: razorpay_order_id,
+    authenticatedUser: {
+      id: user!.id,
+      role: user!.role,
+      centreId: user!.centreId ?? null,
+    },
+    keyId,
+    keySecret,
+  });
+
+  if (!validation.valid) {
+    console.error("[Razorpay Verify Error]", validation.logMessage);
+    // SECURITY: Do NOT mutate payment status to FAILED on browser verification failure.
+    // Preserves pending status so that legitimate retries or authoritative webhooks can succeed.
+    return NextResponse.json(
+      { success: false, error: validation.error },
+      { status: validation.statusCode }
+    );
+  }
+
   const planType = payment.planType;
-  if (!planType || (!MODULE_PRICING[planType] && !CENTRE_PLANS[planType])) {
-    return NextResponse.json({ success: false, error: "Invalid plan type on payment record" }, { status: 400 });
-  }
-
-  // Determine order ownership:
-  // 1. First priority: the payment record itself if it already has userId attached.
-  // 2. Second priority: the Razorpay order notes (authoritative metadata stored at gateway).
-  // 3. Fallback: current authenticated session user (with order ownership check).
-  const keyId = process.env.RAZORPAY_KEY_ID;
-  let orderOwner: { userId: string; centreId: string | null } = {
-    userId: payment.userId || user!.id,
-    centreId: user!.centreId ?? null,
-  };
-
-  if (keyId) {
-    try {
-      const orderRes = await fetch(`https://api.razorpay.com/v1/orders/${razorpay_order_id}`, {
-        headers: { Authorization: "Basic " + Buffer.from(`${keyId}:${keySecret}`).toString("base64") },
-      });
-      if (orderRes.ok) {
-        const order = await orderRes.json();
-        if (order.notes?.userId) {
-          orderOwner = { userId: order.notes.userId, centreId: order.notes.centreId || null };
-        }
-      }
-    } catch (err) {
-      console.error("Could not fetch Razorpay order notes, falling back to payment/session user", err);
-    }
-  }
-
   try {
     const { claimed } = await fulfillPayment(
       payment.id,
-      orderOwner,
+      validation.orderOwner,
       { razorpayPaymentId: razorpay_payment_id, razorpaySignature: razorpay_signature }
     );
     if (!claimed) {
-      // Webhook (or a double click) already granted access.
-      return NextResponse.json({ success: true, message: "Payment already verified", data: { planType } });
+      return NextResponse.json({
+        success: true,
+        message: "Payment already verified",
+        data: { planType },
+      });
     }
   } catch (err) {
-    console.error("Payment fulfilment failed", err);
-    return NextResponse.json({ success: false, error: "Could not activate your plan. Contact support." }, { status: 500 });
+    console.error("[Payment Fulfillment Error]", err);
+    return NextResponse.json(
+      { success: false, error: "Could not activate your plan. Contact support." },
+      { status: 500 }
+    );
   }
 
-  if (isCentrePlanKey(planType)) {
+  if (planType && isCentrePlanKey(planType)) {
     const centrePlan = CENTRE_PLANS[planType];
     return NextResponse.json({
       success: true,
-      message: `${centrePlan.label} activated for your centre`,
-      data: { planType, label: centrePlan.label, daysGranted: centrePlan.days, isCentrePlan: true },
+      message: `${centrePlan?.label || planType} activated for your centre`,
+      data: { planType, label: centrePlan?.label, daysGranted: centrePlan?.days, isCentrePlan: true },
     });
   }
 
-  const plan = MODULE_PRICING[planType];
+  const plan = planType ? MODULE_PRICING[planType] : null;
   return NextResponse.json({
     success: true,
-    message: `Access granted for ${plan.label}`,
-    data: { planType, label: plan.label, daysGranted: plan.days, isCentrePlan: false },
+    message: `Access granted for ${plan?.label || planType}`,
+    data: { planType, label: plan?.label, daysGranted: plan?.days, isCentrePlan: false },
   });
 }
