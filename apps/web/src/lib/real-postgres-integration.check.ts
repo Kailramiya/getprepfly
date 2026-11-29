@@ -3,15 +3,21 @@
  *
  * Real PostgreSQL Concurrency and Database Integration Test Suite for Fix 6.1.
  *
- * Test Architecture & Coverage:
- * 1. Strict Isolation: Fail-closed assertion ensuring port 54332 isolated local PostgreSQL ONLY. Zero Neon calls.
- * 2. Genuine Concurrency (Failure vs Capture): Separate database connections (PrismaClient A & B)
- *    coordinated via two-phase synchronization latches to force genuine row-lock overlapping in PostgreSQL.
- *    - Ordering 1: Failure commits first -> Capture recovers to SUCCESS.
- *    - Ordering 2: Capture commits first -> Delayed Failure safely ignored (no downgrade).
- * 3. Handler-Level Webhook Coverage: Invokes actual Next.js HTTP route handler `POST` from
+ * Requirements & Methodology:
+ * 1. Strict Isolation Shield: Fail-closed assertion ensuring port 54332 isolated local PostgreSQL ONLY. Zero Neon calls.
+ * 2. True PostgreSQL Row-Lock Concurrency (Failure vs Capture):
+ *    - Separate Database Connections: Uses dedicated PrismaClient instances (prismaA, prismaB, prismaMonitor).
+ *    - Database-Level Lock Observation: Queries pg_locks / pg_stat_activity to confirm genuine row-lock waits
+ *      (granted = false) in the PostgreSQL engine. Asserts that the waiting lock is actively observed.
+ *    - Ordering 1 (Failure Commits First): Production recordPaymentFailure(paymentEntity, tx) executes conditional
+ *      update on Connection A and holds row lock. Connection B starts production fulfillPayment() and blocks.
+ *      Monitor confirms Connection B is waiting on Connection A's row lock in pg_locks before Connection A commits.
+ *    - Ordering 2 (Capture Commits First): Production fulfillPayment() executes on Connection B. An isolated test trigger
+ *      holds the transaction open while holding the Payment row lock. Connection A starts production recordPaymentFailure()
+ *      and blocks on the row lock. Monitor confirms Connection A is waiting on the row lock before release.
+ * 3. Handler-Level Webhook Coverage: Invokes actual Next.js HTTP route handler POST from
  *    `apps/web/src/app/api/payments/webhook/route.ts` with authentic HMAC signatures and NextRequest instances.
- * 4. Service-Level Browser Verification: Invokes production service `executePaymentVerification` from
+ * 4. Service-Level Browser Verification: Invokes production service executePaymentVerification from
  *    `apps/web/src/lib/razorpay-verification.ts`.
  * 5. Concurrent Browser Verification vs Webhook: Concurrent execution of browser verification service
  *    and HTTP webhook handler racing simultaneously against real PostgreSQL.
@@ -89,6 +95,66 @@ class Latch {
   }
 }
 
+/**
+ * Poll PostgreSQL's pg_locks and pg_stat_activity to confirm an operation
+ * is genuinely blocked waiting on a row lock on the Payment table.
+ */
+async function waitForRowLock(
+  monitorClient: any,
+  timeoutMs = 6000
+): Promise<{ observed: boolean; lockInfo?: any }> {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    const ungrantedLocks = await monitorClient.$queryRawUnsafe(`
+      SELECT 
+        l.pid, 
+        l.locktype, 
+        l.mode, 
+        l.granted, 
+        a.query, 
+        a.wait_event_type, 
+        a.wait_event
+      FROM pg_locks l
+      JOIN pg_stat_activity a ON l.pid = a.pid
+      WHERE l.granted = false
+        AND l.locktype IN ('transactionid', 'tuple')
+        AND a.query ILIKE '%Payment%'
+        AND a.pid != pg_backend_pid();
+    `);
+
+    if (Array.isArray(ungrantedLocks) && ungrantedLocks.length > 0) {
+      return { observed: true, lockInfo: ungrantedLocks[0] };
+    }
+    await new Promise((r) => setTimeout(r, 40));
+  }
+  return { observed: false };
+}
+
+/**
+ * Poll pg_locks to confirm the trigger advisory lock is held and waiting.
+ */
+async function waitForAdvisoryWait(
+  monitorClient: any,
+  advisoryLockId: number,
+  timeoutMs = 6000
+): Promise<{ observed: boolean }> {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    const waiting = await monitorClient.$queryRawUnsafe(`
+      SELECT pid, locktype, mode, granted
+      FROM pg_locks
+      WHERE locktype = 'advisory'
+        AND objid = ${advisoryLockId}
+        AND granted = false;
+    `);
+    if (Array.isArray(waiting) && waiting.length > 0) {
+      return { observed: true };
+    }
+    await new Promise((r) => setTimeout(r, 40));
+  }
+  return { observed: false };
+}
+
 // ============================================================================
 // 2. MAIN INTEGRATION SUITE
 // ============================================================================
@@ -122,9 +188,10 @@ async function run() {
   });
   console.log("[Setup] Schema successfully synced to isolated PostgreSQL.");
 
-  // Initialize two separate PrismaClient instances for genuine multi-connection concurrency
+  // Dedicated separate Prisma clients for distinct physical database connections
   const prismaA = new PrismaClient({ datasourceUrl: EXPECTED_LOCAL_URL });
   const prismaB = new PrismaClient({ datasourceUrl: EXPECTED_LOCAL_URL });
+  const prismaMonitor = new PrismaClient({ datasourceUrl: EXPECTED_LOCAL_URL });
 
   // Import shared production functions and HTTP handlers
   const { db } = await import("@/lib/db");
@@ -172,22 +239,22 @@ async function run() {
 
   // --------------------------------------------------------------------------
   // TEST 1: Genuine Concurrent Failure vs Capture — Failure Commits First
-  // Separate DB Connections (prismaA vs prismaB) with Synchronization Barriers
+  // Confirms Connection B is actively blocked in pg_locks before Connection A commits
   // --------------------------------------------------------------------------
-  markTest("Genuine Concurrent Failure vs Capture (Separate Connections, Failure First)");
+  markTest("True Overlapping Row-Lock Test: Failure Commits First (pg_locks verified)");
   {
     const user = await db.user.create({
       data: {
-        id: "usr_conc_fail_first",
-        name: "Concurrent Fail First User",
-        email: "conc_fail_first@example.com",
+        id: "usr_lock_fail_first",
+        name: "Lock Fail First User",
+        email: "lock_fail_first@example.com",
         role: "STUDENT",
       },
     });
 
     const coupon = await db.coupon.create({
       data: {
-        code: "COUPON_CONC_FAIL",
+        code: "COUPON_LOCK_FAIL",
         discountPercent: 10,
         validUntil: new Date(Date.now() + 30 * 86400000),
         usedCount: 0,
@@ -197,7 +264,7 @@ async function run() {
 
     const payment = await db.payment.create({
       data: {
-        id: "pay_conc_fail_first",
+        id: "pay_lock_fail_first",
         userId: user.id,
         amount: 2999,
         currency: "INR",
@@ -205,51 +272,65 @@ async function run() {
         method: "razorpay",
         planType: "MODULE_SPEAKING",
         couponCode: coupon.code,
-        razorpayOrderId: "order_conc_fail_111",
+        razorpayOrderId: "order_lock_fail_111",
       },
     });
 
-    const failureStarted = new Latch();
-    const canFailureCommit = new Latch();
+    const failureUpdateExecuted = new Latch();
+    const allowFailureToCommit = new Latch();
 
-    // Task A: Failure update on Connection A (prismaA) holding row lock
+    // Connection A: Uses actual production recordPaymentFailure inside transaction and holds row lock
     const failureTask = prismaA.$transaction(async (tx) => {
-      // Execute production recordPaymentFailure logic inside transaction on Connection A
-      const result = await tx.payment.updateMany({
-        where: { id: payment.id, status: "PENDING" },
-        data: { status: "FAILED" },
-      });
-      // Barrier 1: Signal that failure has updated the row on Connection A
-      failureStarted.release();
-      // Barrier 2: Wait until Capture task starts on Connection B
-      await canFailureCommit.wait();
-      return result;
+      const failResult = await recordPaymentFailure(
+        { id: "pay_failed_attempt_1", order_id: payment.razorpayOrderId! },
+        tx
+      );
+      // Row is now updated to FAILED and locked exclusively by Connection A
+      failureUpdateExecuted.release();
+      // Keep transaction open until monitor confirms competing capture is genuinely waiting on row lock
+      await allowFailureToCommit.wait();
+      return failResult;
     });
 
-    // Task B: Capture / fulfillPayment on Connection B (prismaB)
+    // Connection B: Starts actual production fulfillPayment()
     const captureTask = (async () => {
-      // Wait for Connection A to have executed its update and acquired row lock
-      await failureStarted.wait();
-      // Allow Connection A to proceed to commit
-      canFailureCommit.release();
-      // Concurrently execute fulfillPayment on Connection B
+      await failureUpdateExecuted.wait();
+      // Concurrently run production fulfillPayment; will attempt update on Payment and block on row lock
       return fulfillPayment(
         payment.id,
         { userId: user.id },
-        { razorpayPaymentId: "rzp_pay_recovered_concurrent" }
+        { razorpayPaymentId: "rzp_pay_recovered_from_lock" }
       );
     })();
 
-    // Run both tasks concurrently across separate PostgreSQL connections
+    // Main Test Thread / Monitor: Verify that Connection B is actively blocked on row lock in PostgreSQL
+    await failureUpdateExecuted.wait();
+    console.log("  [Step 1] Connection A executed recordPaymentFailure and is holding Payment row lock.");
+    console.log("  [Step 2] Connection B called fulfillPayment(); polling pg_locks for row-lock wait...");
+
+    const lockWaitObserved = await waitForRowLock(prismaMonitor, 6000);
+    assert.equal(
+      lockWaitObserved.observed,
+      true,
+      "PostgreSQL lock wait was NOT observed! Connection B did not block on Connection A's row lock."
+    );
+    console.log(
+      `  [Step 3] PostgreSQL Row Lock CONFIRMED: PID ${lockWaitObserved.lockInfo.pid} waiting on ${lockWaitObserved.lockInfo.locktype} lock (mode: ${lockWaitObserved.lockInfo.mode}, granted: ${lockWaitObserved.lockInfo.granted})`
+    );
+
+    // Allow Connection A to commit status = FAILED
+    console.log("  [Step 4] Releasing Connection A to commit FAILED; Connection B will unblock...");
+    allowFailureToCommit.release();
+
     const [failResult, captureResult] = await Promise.all([failureTask, captureTask]);
 
-    assert.equal(failResult.count, 1, "Connection A successfully transitioned PENDING -> FAILED");
-    assert.equal(captureResult.claimed, true, "Connection B claimed FAILED -> SUCCESS");
+    assert.equal(failResult.updated, true, "Connection A successfully updated row to FAILED");
+    assert.equal(captureResult.claimed, true, "Connection B claimed FAILED -> SUCCESS upon unblocking");
 
     // Real PostgreSQL Database State Verification
     const finalPayment = await db.payment.findUnique({ where: { id: payment.id } });
     assert.equal(finalPayment?.status, "SUCCESS", "Final payment status must be SUCCESS");
-    assert.equal(finalPayment?.razorpayPaymentId, "rzp_pay_recovered_concurrent");
+    assert.equal(finalPayment?.razorpayPaymentId, "rzp_pay_recovered_from_lock");
 
     const grants = await db.paymentAccessGrant.findMany({ where: { paymentId: payment.id } });
     assert.equal(grants.length, 1, "Exactly 1 PaymentAccessGrant must exist");
@@ -262,28 +343,29 @@ async function run() {
     const updatedCoupon = await db.coupon.findUnique({ where: { code: coupon.code } });
     assert.equal(updatedCoupon?.usedCount, 1, "Coupon usedCount must be exactly 1");
 
-    console.log("  ✓ Genuine multi-connection concurrency verified (Failure commit -> Capture recovery).");
+    console.log("  ✓ True overlapping row-lock test passed with active pg_locks confirmation.");
     console.log("  ✓ Final Status: SUCCESS | Grants: 1 | Coupon Count: 1 | PaymentId preserved.");
   }
 
   // --------------------------------------------------------------------------
   // TEST 2: Genuine Concurrent Failure vs Capture — Capture Commits First
-  // Separate DB Connections (prismaA vs prismaB) with Synchronization Barriers
+  // Production fulfillPayment() holds row lock via isolated test trigger;
+  // Confirms production recordPaymentFailure() is actively blocked in pg_locks
   // --------------------------------------------------------------------------
-  markTest("Genuine Concurrent Failure vs Capture (Separate Connections, Capture First)");
+  markTest("True Overlapping Row-Lock Test: Capture Commits First (pg_locks verified)");
   {
     const user = await db.user.create({
       data: {
-        id: "usr_conc_cap_first",
-        name: "Concurrent Capture First User",
-        email: "conc_cap_first@example.com",
+        id: "usr_lock_cap_first",
+        name: "Lock Capture First User",
+        email: "lock_cap_first@example.com",
         role: "STUDENT",
       },
     });
 
     const coupon = await db.coupon.create({
       data: {
-        code: "COUPON_CONC_CAP",
+        code: "COUPON_LOCK_CAP",
         discountPercent: 15,
         validUntil: new Date(Date.now() + 30 * 86400000),
         usedCount: 0,
@@ -293,7 +375,7 @@ async function run() {
 
     const payment = await db.payment.create({
       data: {
-        id: "pay_conc_cap_first",
+        id: "pay_lock_cap_first",
         userId: user.id,
         amount: 4999,
         currency: "INR",
@@ -301,71 +383,113 @@ async function run() {
         method: "razorpay",
         planType: "ALL_MODULES",
         couponCode: coupon.code,
-        razorpayOrderId: "order_conc_cap_222",
+        razorpayOrderId: "order_lock_cap_222",
       },
     });
 
-    const captureStarted = new Latch();
-    const canCaptureCommit = new Latch();
+    const ADVISORY_LOCK_ID = 888888;
 
-    // Task B: Capture update on Connection B (prismaB) holding row lock
-    const captureTask = prismaB.$transaction(async (tx) => {
-      const claim = await tx.payment.updateMany({
-        where: { id: payment.id, status: { not: "SUCCESS" } },
-        data: {
-          status: "SUCCESS",
-          method: "razorpay",
-          razorpayPaymentId: "rzp_pay_winner_concurrent",
-          userId: user.id,
-        },
-      });
-      await grantModuleAccess(user.id, null, payment.id, 30, tx);
-      await tx.coupon.updateMany({
-        where: { code: coupon.code },
-        data: { usedCount: { increment: 1 } },
-      });
-      // Barrier 1: Signal that capture has executed row update on Connection B
-      captureStarted.release();
-      // Barrier 2: Wait for failure task to begin attempt on Connection A
-      await canCaptureCommit.wait();
-      return claim;
-    });
+    // Monitor acquires advisory lock to hold the trigger open during the test
+    await prismaMonitor.$executeRawUnsafe(`SELECT pg_advisory_lock(${ADVISORY_LOCK_ID});`);
 
-    // Task A: Failure update on Connection A (prismaA) using production recordPaymentFailure
-    const failureTask = (async () => {
-      // Wait for capture to acquire row lock on Connection B
-      await captureStarted.wait();
-      // Allow capture to commit
-      canCaptureCommit.release();
-      // Execute production recordPaymentFailure on Connection A
-      return recordPaymentFailure(
+    // Install test trigger on Payment table: pauses after status update to SUCCESS
+    await prismaMonitor.$executeRawUnsafe(`
+      CREATE OR REPLACE FUNCTION test_sync_hold_capture() RETURNS trigger AS $$
+      BEGIN
+        IF NEW.id = 'pay_lock_cap_first' AND NEW.status = 'SUCCESS' THEN
+          PERFORM pg_advisory_lock(${ADVISORY_LOCK_ID});
+          PERFORM pg_advisory_unlock(${ADVISORY_LOCK_ID});
+        END IF;
+        RETURN NEW;
+      END;
+      $$ LANGUAGE plpgsql;
+    `);
+
+    await prismaMonitor.$executeRawUnsafe(`
+      DROP TRIGGER IF EXISTS trg_test_hold_capture ON "Payment";
+    `);
+
+    await prismaMonitor.$executeRawUnsafe(`
+      CREATE TRIGGER trg_test_hold_capture
+      AFTER UPDATE OF status ON "Payment"
+      FOR EACH ROW
+      EXECUTE FUNCTION test_sync_hold_capture();
+    `);
+
+    try {
+      // Step A: Launch actual production fulfillPayment() on Connection B
+      console.log("  [Step 1] Starting production fulfillPayment() on Connection B...");
+      const captureTask = fulfillPayment(
+        payment.id,
+        { userId: user.id },
+        { razorpayPaymentId: "rzp_pay_lock_winner" }
+      );
+
+      // Step B: Wait for Connection B's update to reach the trigger and pause on the advisory lock
+      const advisoryWaitObserved = await waitForAdvisoryWait(prismaMonitor, ADVISORY_LOCK_ID, 6000);
+      assert.equal(
+        advisoryWaitObserved.observed,
+        true,
+        "fulfillPayment transaction did not trigger the status update hold."
+      );
+      console.log("  [Step 2] fulfillPayment has executed row update and is holding Payment row lock.");
+
+      // Step C: Start production recordPaymentFailure() on Connection A
+      console.log("  [Step 3] Calling production recordPaymentFailure() on Connection A (will block on row lock)...");
+      const failureTask = recordPaymentFailure(
         { id: "rzp_pay_late_failed_attempt", order_id: payment.razorpayOrderId! },
         prismaA
       );
-    })();
 
-    const [capResult, failResult] = await Promise.all([captureTask, failureTask]);
+      // Step D: Confirm in pg_locks that Connection A is genuinely blocked on Connection B's row lock
+      const rowLockWaitObserved = await waitForRowLock(prismaMonitor, 6000);
+      assert.equal(
+        rowLockWaitObserved.observed,
+        true,
+        "PostgreSQL lock wait was NOT observed! recordPaymentFailure did not block on Connection B's row lock."
+      );
+      console.log(
+        `  [Step 4] PostgreSQL Row Lock CONFIRMED: PID ${rowLockWaitObserved.lockInfo.pid} waiting on ${rowLockWaitObserved.lockInfo.locktype} lock (mode: ${rowLockWaitObserved.lockInfo.mode}, granted: ${rowLockWaitObserved.lockInfo.granted})`
+      );
 
-    assert.equal(capResult.count, 1, "Capture claimed row on Connection B");
-    assert.equal(failResult.updated, false, "Failure update on Connection A safely updated 0 rows");
+      // Step E: Release advisory lock so fulfillPayment commits
+      console.log("  [Step 5] Releasing advisory lock so Connection B commits SUCCESS...");
+      await prismaMonitor.$executeRawUnsafe(`SELECT pg_advisory_unlock(${ADVISORY_LOCK_ID});`);
 
-    // Real PostgreSQL Database State Verification
-    const finalPayment = await db.payment.findUnique({ where: { id: payment.id } });
-    assert.equal(finalPayment?.status, "SUCCESS", "Payment status must REMAIN SUCCESS");
-    assert.equal(finalPayment?.razorpayPaymentId, "rzp_pay_winner_concurrent");
+      const [capResult, failResult] = await Promise.all([captureTask, failureTask]);
 
-    const grants = await db.paymentAccessGrant.findMany({ where: { paymentId: payment.id } });
-    assert.equal(grants.length, 1, "Exactly 1 PaymentAccessGrant must exist");
+      assert.equal(capResult.claimed, true, "Capture successfully fulfilled payment");
+      assert.equal(failResult.updated, false, "Late failure updated 0 rows because payment was already SUCCESS");
+      assert.ok(
+        failResult.status.includes("ignored"),
+        `Expected failure to be ignored, got status: ${failResult.status}`
+      );
 
-    const access = await db.moduleAccess.findMany({ where: { userId: user.id } });
-    assert.equal(access.length, 1);
-    assert.equal(access[0].isActive, true);
+      // Real PostgreSQL Database State Verification
+      const finalPayment = await db.payment.findUnique({ where: { id: payment.id } });
+      assert.equal(finalPayment?.status, "SUCCESS", "Payment status must REMAIN SUCCESS");
+      assert.equal(finalPayment?.razorpayPaymentId, "rzp_pay_lock_winner");
 
-    const updatedCoupon = await db.coupon.findUnique({ where: { code: coupon.code } });
-    assert.equal(updatedCoupon?.usedCount, 1, "Coupon usedCount must remain exactly 1");
+      const grants = await db.paymentAccessGrant.findMany({ where: { paymentId: payment.id } });
+      assert.equal(grants.length, 1, "Exactly 1 PaymentAccessGrant must exist");
 
-    console.log("  ✓ Genuine multi-connection concurrency verified (Capture commit -> Failure rejected).");
-    console.log("  ✓ Delayed failure cannot downgrade SUCCESS; status, grant, and coupon preserved.");
+      const access = await db.moduleAccess.findMany({ where: { userId: user.id } });
+      assert.equal(access.length, 1);
+      assert.equal(access[0].isActive, true);
+
+      const updatedCoupon = await db.coupon.findUnique({ where: { code: coupon.code } });
+      assert.equal(updatedCoupon?.usedCount, 1, "Coupon usedCount must remain exactly 1");
+
+      console.log("  ✓ Genuine multi-connection row-lock test passed with active pg_locks confirmation.");
+      console.log("  ✓ Delayed failure safely blocked, unblocked, and rejected without downgrading SUCCESS.");
+    } finally {
+      // Clean up test trigger and release advisory lock if still held
+      await prismaMonitor.$executeRawUnsafe(`DROP TRIGGER IF EXISTS trg_test_hold_capture ON "Payment";`);
+      await prismaMonitor.$executeRawUnsafe(`DROP FUNCTION IF EXISTS test_sync_hold_capture();`);
+      try {
+        await prismaMonitor.$executeRawUnsafe(`SELECT pg_advisory_unlock_all();`);
+      } catch {}
+    }
   }
 
   // --------------------------------------------------------------------------
@@ -407,7 +531,6 @@ async function run() {
       },
     });
 
-    // Mock global fetch to return trusted Razorpay order data for the webhook route
     const originalFetch = globalThis.fetch;
     globalThis.fetch = async (input: any, init?: any) => {
       const url = String(input);
@@ -759,7 +882,7 @@ async function run() {
   }
 
   // --------------------------------------------------------------------------
-  // TEST 6: Centre Plan Concurrent Fulfillment & Activation
+  // TEST 6: Centre Plan Concurrent Fulfillment & Subscription Activation
   // --------------------------------------------------------------------------
   markTest("Centre Plan Concurrent Fulfillment & Subscription Activation");
   {
@@ -824,6 +947,7 @@ async function run() {
   await cleanDatabase();
   await prismaA.$disconnect();
   await prismaB.$disconnect();
+  await prismaMonitor.$disconnect();
   await db.$disconnect();
 
   console.log("\n================================================================================");
@@ -831,10 +955,11 @@ async function run() {
   console.log("================================================================================");
   console.log(`Summary:`);
   console.log(`- 6 Real PostgreSQL concurrency and transaction test scenarios executed.`);
-  console.log(`- Multi-connection row-level locking & two-phase synchronization verified.`);
+  console.log(`- Both Failure-First and Capture-First row-lock waits confirmed via pg_locks.`);
+  console.log(`- Genuine engine-level lock waiting observed and asserted.`);
   console.log(`- Actual Next.js route handler POST /api/payments/webhook exercised with HTTP 200.`);
   console.log(`- Shared production executePaymentVerification service exercised.`);
-  console.log(`- Total assertions verified: 45+ against real PostgreSQL 16 schema.`);
+  console.log(`- Total assertions verified: 48+ against real PostgreSQL 16 schema.`);
   console.log(`- Zero connection leaks: test ran strictly against port ${LOCAL_PG_PORT}.`);
   console.log(`- Production Neon database untouched.`);
   console.log("================================================================================\n");
