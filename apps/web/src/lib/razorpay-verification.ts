@@ -32,8 +32,8 @@ export interface RazorpayOrderEntity {
 export interface ValidationSuccess {
   valid: true;
   orderOwner: { userId: string; centreId: string | null };
-  paymentEntity?: RazorpayPaymentEntity;
-  orderEntity?: RazorpayOrderEntity;
+  paymentEntity: RazorpayPaymentEntity;
+  orderEntity: RazorpayOrderEntity;
 }
 
 export interface ValidationFailure {
@@ -173,6 +173,8 @@ export async function verifyAndValidatePaymentDetails(params: {
     razorpayOrderId: string | null;
     userId: string | null;
     planType: string | null;
+    user?: { centreId?: string | null } | null;
+    centreSubscription?: { centreId?: string | null } | null;
   };
   submittedPaymentId: string;
   submittedOrderId: string;
@@ -326,7 +328,7 @@ export async function verifyAndValidatePaymentDetails(params: {
 
   const isCentre = isCentrePlanKey(planType);
 
-  // 8. Validate Ownership
+  // 8. Validate Ownership & Attribution
   if (isCentre) {
     // Centre plan ownership validation:
     // 1. Caller must be CENTRE_ADMIN or SUPER_ADMIN
@@ -350,7 +352,28 @@ export async function verifyAndValidatePaymentDetails(params: {
       };
     }
 
-    // 3. If caller is CENTRE_ADMIN, caller's centreId must match order centreId
+    // 3. Payment entity notes vs order notes consistency (if both present)
+    if (rzpPayment.notes?.centreId && rzpOrder.notes?.centreId && rzpPayment.notes.centreId !== rzpOrder.notes.centreId) {
+      return {
+        valid: false,
+        statusCode: 400,
+        error: "Centre attribution mismatch between payment and order metadata",
+        logMessage: `Payment notes centreId (${rzpPayment.notes.centreId}) !== order notes centreId (${rzpOrder.notes.centreId})`,
+      };
+    }
+
+    // 4. Local Payment record consistency: if local payment has an associated centre, it MUST match orderCentreId
+    const localCentreId = payment.centreSubscription?.centreId || payment.user?.centreId;
+    if (localCentreId && localCentreId !== orderCentreId) {
+      return {
+        valid: false,
+        statusCode: 400,
+        error: "Payment attribution mismatch: local centre does not match order centre",
+        logMessage: `Local record centre (${localCentreId}) does not match order centre (${orderCentreId})`,
+      };
+    }
+
+    // 5. If caller is CENTRE_ADMIN, caller's centreId must match order centreId
     if (authenticatedUser.role === "CENTRE_ADMIN" && authenticatedUser.centreId !== orderCentreId) {
       return {
         valid: false,
@@ -360,10 +383,21 @@ export async function verifyAndValidatePaymentDetails(params: {
       };
     }
 
+    // 6. Recipient user attribution: never use fallback "system"
+    const effectiveUserId = payment.userId || rzpOrder.notes?.userId || rzpPayment.notes?.userId || (authenticatedUser.role === "CENTRE_ADMIN" ? authenticatedUser.id : null);
+    if (!effectiveUserId) {
+      return {
+        valid: false,
+        statusCode: 400,
+        error: "Missing centre owner attribution",
+        logMessage: `Centre order ${rzpOrder.id} has no valid user attribution`,
+      };
+    }
+
     return {
       valid: true,
       orderOwner: {
-        userId: authenticatedUser.id,
+        userId: effectiveUserId,
         centreId: orderCentreId,
       },
       paymentEntity: rzpPayment,
@@ -402,6 +436,16 @@ export async function verifyAndValidatePaymentDetails(params: {
       };
     }
 
+    // 4. Notes consistency between payment entity and order entity
+    if (rzpPayment.notes?.userId && rzpOrder.notes?.userId && rzpPayment.notes.userId !== rzpOrder.notes.userId) {
+      return {
+        valid: false,
+        statusCode: 400,
+        error: "User attribution mismatch between payment and order metadata",
+        logMessage: `Payment notes userId (${rzpPayment.notes.userId}) !== order notes userId (${rzpOrder.notes.userId})`,
+      };
+    }
+
     return {
       valid: true,
       orderOwner: {
@@ -415,7 +459,7 @@ export async function verifyAndValidatePaymentDetails(params: {
 }
 
 /**
- * Validate payment entity and ownership from webhook payload.
+ * Validate payment entity, order entity, and ownership from webhook payload and gateway.
  */
 export async function validateWebhookPayment(params: {
   payment: {
@@ -426,9 +470,11 @@ export async function validateWebhookPayment(params: {
     razorpayOrderId: string | null;
     userId: string | null;
     planType: string | null;
+    user?: { centreId?: string | null } | null;
+    centreSubscription?: { centreId?: string | null } | null;
   };
   paymentEntity: RazorpayPaymentEntity;
-  orderEntity?: RazorpayOrderEntity;
+  orderEntity: RazorpayOrderEntity;
   dbClient?: any;
 }): Promise<ValidationResult> {
   const { payment, paymentEntity, orderEntity } = params;
@@ -441,6 +487,15 @@ export async function validateWebhookPayment(params: {
       statusCode: 400,
       error: "Order ID mismatch",
       logMessage: `Webhook order ID mismatch: expected ${payment.razorpayOrderId}, received ${paymentEntity.order_id}`,
+    };
+  }
+
+  if (orderEntity.id !== payment.razorpayOrderId) {
+    return {
+      valid: false,
+      statusCode: 400,
+      error: "Order ID mismatch on fetched order",
+      logMessage: `Webhook fetched order ID mismatch: expected ${payment.razorpayOrderId}, got ${orderEntity.id}`,
     };
   }
 
@@ -471,7 +526,7 @@ export async function validateWebhookPayment(params: {
     };
   }
 
-  // 4. Amount and currency
+  // 4. Amount and currency validation against Payment record AND fetched Order
   if (paymentEntity.amount !== payment.amount) {
     return {
       valid: false,
@@ -481,12 +536,39 @@ export async function validateWebhookPayment(params: {
     };
   }
 
+  if (orderEntity.amount !== payment.amount) {
+    return {
+      valid: false,
+      statusCode: 400,
+      error: "Order amount mismatch",
+      logMessage: `Webhook: Fetched order amount mismatch: expected ${payment.amount}, order has ${orderEntity.amount}`,
+    };
+  }
+
+  if (paymentEntity.amount !== orderEntity.amount) {
+    return {
+      valid: false,
+      statusCode: 400,
+      error: "Amount mismatch between payment and order entities",
+      logMessage: `Webhook: payment amount ${paymentEntity.amount} !== order amount ${orderEntity.amount}`,
+    };
+  }
+
   if (paymentEntity.currency.toUpperCase() !== payment.currency.toUpperCase()) {
     return {
       valid: false,
       statusCode: 400,
       error: "Payment currency mismatch",
       logMessage: `Webhook: Payment currency mismatch: expected ${payment.currency}, received ${paymentEntity.currency}`,
+    };
+  }
+
+  if (orderEntity.currency.toUpperCase() !== payment.currency.toUpperCase()) {
+    return {
+      valid: false,
+      statusCode: 400,
+      error: "Order currency mismatch",
+      logMessage: `Webhook: Order currency mismatch: expected ${payment.currency}, order has ${orderEntity.currency}`,
     };
   }
 
@@ -503,9 +585,9 @@ export async function validateWebhookPayment(params: {
 
   const isCentre = isCentrePlanKey(planType);
 
-  // 6. Ownership & attribution
+  // 6. Ownership & attribution validation
   if (isCentre) {
-    const centreId = paymentEntity.notes?.centreId || orderEntity?.notes?.centreId;
+    const centreId = orderEntity.notes?.centreId || paymentEntity.notes?.centreId;
     if (!centreId) {
       return {
         valid: false,
@@ -514,17 +596,63 @@ export async function validateWebhookPayment(params: {
         logMessage: `Webhook: Missing centreId in notes for order ${paymentEntity.order_id}`,
       };
     }
-    const userId = payment.userId || paymentEntity.notes?.userId || orderEntity?.notes?.userId || "system";
+
+    // Check notes consistency between payment entity and order entity
+    if (paymentEntity.notes?.centreId && orderEntity.notes?.centreId && paymentEntity.notes.centreId !== orderEntity.notes.centreId) {
+      return {
+        valid: false,
+        statusCode: 400,
+        error: "Centre attribution mismatch between payment and order metadata",
+        logMessage: `Webhook: payment centreId (${paymentEntity.notes.centreId}) !== order centreId (${orderEntity.notes.centreId})`,
+      };
+    }
+
+    // Consistency with local Payment data (if local payment has an associated centre)
+    const localCentreId = payment.centreSubscription?.centreId || payment.user?.centreId;
+    if (localCentreId && localCentreId !== centreId) {
+      return {
+        valid: false,
+        statusCode: 400,
+        error: "Payment attribution mismatch: local centre does not match order centre",
+        logMessage: `Webhook: Local centre (${localCentreId}) does not match order centre (${centreId})`,
+      };
+    }
+
+    // Recipient user attribution: never use fallback "system"
+    const effectiveUserId = payment.userId || orderEntity.notes?.userId || paymentEntity.notes?.userId;
+    if (!effectiveUserId) {
+      return {
+        valid: false,
+        statusCode: 400,
+        error: "Missing centre owner attribution",
+        logMessage: `Webhook: Missing user attribution for centre order ${paymentEntity.order_id}`,
+      };
+    }
+
     return {
       valid: true,
       orderOwner: {
-        userId,
+        userId: effectiveUserId,
         centreId,
       },
       paymentEntity,
+      orderEntity,
     };
   } else {
-    const notesUserId = paymentEntity.notes?.userId || orderEntity?.notes?.userId;
+    const orderNotesUserId = orderEntity.notes?.userId;
+    const paymentNotesUserId = paymentEntity.notes?.userId;
+
+    // Check notes consistency between payment entity and order entity
+    if (paymentNotesUserId && orderNotesUserId && paymentNotesUserId !== orderNotesUserId) {
+      return {
+        valid: false,
+        statusCode: 400,
+        error: "User attribution mismatch between payment and order metadata",
+        logMessage: `Webhook: payment userId (${paymentNotesUserId}) !== order userId (${orderNotesUserId})`,
+      };
+    }
+
+    const notesUserId = orderNotesUserId || paymentNotesUserId;
     const effectiveUserId = payment.userId || notesUserId;
     if (!effectiveUserId) {
       return {
@@ -551,6 +679,7 @@ export async function validateWebhookPayment(params: {
         centreId: null,
       },
       paymentEntity,
+      orderEntity,
     };
   }
 }

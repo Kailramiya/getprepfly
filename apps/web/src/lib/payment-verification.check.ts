@@ -1,9 +1,9 @@
 /**
  * apps/web/src/lib/payment-verification.check.ts
  *
- * Automated Test Suite for Fix 6: Razorpay Payment Verification & Fulfillment Hardening
+ * Automated Test Suite for Fix 6 & Fix 6.1: Razorpay Payment Verification & Fulfillment Hardening
  *
- * Test Scenarios:
+ * Scenarios:
  * 1. Correct signature and captured payment (browser verification succeeds, access granted).
  * 2. Invalid signature (rejected with 400, payment remains PENDING without mutation, no access granted).
  * 3. Wrong payment ID (tampered payment ID does not match entity or already consumed, rejected with 400/409, payment remains PENDING, no access granted).
@@ -20,6 +20,18 @@
  * 14. Database failure during entitlement fulfillment (simulated error inside fulfillPayment transaction triggers atomic rollback, payment remains claimable, no partial grant).
  * 15. Existing successful payment must never be downgraded on invalid verification call (calling verify with forged/invalid signature for an already SUCCESS payment must NOT change status to FAILED and must return 200 / not overwrite).
  * 16. Denial of Service Protection: An attacker submits an invalid signature with a victim's PENDING order ID. The request must be rejected with 400, and the victim's payment must remain PENDING.
+ *
+ * Fix 6.1 Additions:
+ * 17. Centre A admin attempting to verify Centre B payment (rejected with 403, payment remains PENDING).
+ * 18. SUPER_ADMIN with inconsistent centre attribution (rejected with 400, cannot silently change intended centre).
+ * 19. SUCCESS shortcut for an unrelated centre admin (rejected with 403, cannot view another centre's verified payment).
+ * 20. Webhook amount mismatch (payment entity amount != payment record amount, rejected with 400).
+ * 21. Webhook order amount mismatch (fetched order entity amount != payment record amount, rejected with 400).
+ * 22. Webhook notes mismatch (payment entity notes disagree with order entity notes, rejected with 400).
+ * 23. Missing centre owner attribution (no user ID in payment or notes, rejected with 400, never falls back to "system").
+ * 24. payment.failed event followed by payment.captured event (failed attempt 1 followed by captured attempt 2 fulfills cleanly).
+ * 25. payment.captured event followed by delayed payment.failed event (delayed failure cannot downgrade SUCCESS payment).
+ * 26. Temporary Razorpay API failure followed by successful webhook retry (returns 502 for retry, succeeds on second delivery).
  */
 
 import assert from "node:assert/strict";
@@ -32,6 +44,7 @@ import {
   validateWebhookPayment,
   RazorpayPaymentEntity,
   RazorpayOrderEntity,
+  fetchRazorpayOrder,
 } from "./razorpay-verification";
 
 // Test Environment Constants
@@ -51,6 +64,8 @@ interface MockPayment {
   razorpaySignature?: string | null;
   planType: string | null;
   createdAt: Date;
+  user?: { centreId?: string | null } | null;
+  centreSubscription?: { centreId?: string | null } | null;
 }
 
 interface MockPaymentAccessGrant {
@@ -138,6 +153,9 @@ class TestDb {
         paymentId: payment.id,
         status: "ACTIVE",
       });
+      if (!payment.centreSubscription) {
+        payment.centreSubscription = { centreId: who.centreId };
+      }
     } else {
       const accessId = "acc_" + Math.random().toString(36).slice(2, 8);
       this.accesses.push({
@@ -163,6 +181,7 @@ class TestDb {
 // Global fetch mock dispatcher
 const mockGatewayPayments = new Map<string, RazorpayPaymentEntity>();
 const mockGatewayOrders = new Map<string, RazorpayOrderEntity>();
+let failNextOrderFetch = false;
 
 function setupGatewayMocks() {
   const originalFetch = globalThis.fetch;
@@ -184,6 +203,14 @@ function setupGatewayMocks() {
     }
 
     if (urlStr.includes("api.razorpay.com/v1/orders/")) {
+      if (failNextOrderFetch) {
+        failNextOrderFetch = false;
+        return new Response(JSON.stringify({ error: { description: "Gateway 502 Bad Gateway" } }), {
+          status: 502,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+
       const orderId = urlStr.split("api.razorpay.com/v1/orders/")[1];
       const entity = mockGatewayOrders.get(orderId);
       if (!entity) {
@@ -211,7 +238,7 @@ function computeWebhookSignature(body: string, secret: string) {
 }
 
 async function runTestSuite() {
-  console.log("Starting FIX 6 Razorpay Verification & Fulfillment Test Suite...\n");
+  console.log("Starting FIX 6 & FIX 6.1 Razorpay Verification & Fulfillment Test Suite...\n");
   setupGatewayMocks();
 
   const db = new TestDb();
@@ -228,21 +255,25 @@ async function runTestSuite() {
       return { status: 404, error: "Payment record not found" };
     }
 
-    // Idempotency check: an already SUCCESS payment is never downgraded
+    // Idempotency: SUCCESS shortcut with strict centre and user ownership checks
     if (payment.status === "SUCCESS") {
-      const isOwner =
-        payment.userId === params.user.id ||
-        (params.user.centreId && params.user.role === "CENTRE_ADMIN") ||
-        params.user.role === "SUPER_ADMIN";
-
-      if (!isOwner) {
-        return { status: 403, error: "You are not authorized to access this payment" };
+      const isCentre = payment.planType?.startsWith("CENTRE_") || payment.planType?.startsWith("ANNUAL_");
+      if (isCentre) {
+        const intendedCentreId = payment.centreSubscription?.centreId || payment.user?.centreId;
+        if (params.user.role === "CENTRE_ADMIN") {
+          if (!intendedCentreId || params.user.centreId !== intendedCentreId) {
+            return { status: 403, error: "You are not authorized for this centre's payment" };
+          }
+        } else if (params.user.role !== "SUPER_ADMIN") {
+          return { status: 403, error: "Only centre administrators can access centre payments" };
+        }
+      } else {
+        if (params.user.role !== "SUPER_ADMIN" && payment.userId !== params.user.id) {
+          return { status: 403, error: "You are not authorized to access this payment" };
+        }
       }
-      return { status: 200, success: true, message: "Payment already verified" };
-    }
 
-    if (payment.status === "FAILED") {
-      return { status: 400, error: "Payment has failed or expired" };
+      return { status: 200, success: true, message: "Payment already verified" };
     }
 
     // Signature check using constant-time comparison
@@ -288,25 +319,45 @@ async function runTestSuite() {
     // Handle payment.failed event from Razorpay
     if (event.event === "payment.failed") {
       const paymentEntity = event.payload?.payment?.entity;
-      if (paymentEntity?.order_id) {
-        await db.payment.updateMany({
-          where: { razorpayOrderId: paymentEntity.order_id, status: "PENDING" },
-          data: { status: "FAILED" },
-        });
+      if (!paymentEntity?.order_id) return { status: 200, statusText: "ignored: no order id" };
+
+      const payment = await db.payment.findUnique({ where: { razorpayOrderId: paymentEntity.order_id } });
+      if (!payment) return { status: 200, statusText: "ignored: order not found" };
+
+      // CRITICAL: An older failure event must NEVER overwrite an already captured/successful payment
+      if (payment.status === "SUCCESS") {
+        return { status: 200, statusText: "ignored: payment already successful" };
       }
+
+      // If local payment was already associated with a different successful payment ID, ignore failure
+      if (payment.razorpayPaymentId && payment.razorpayPaymentId !== paymentEntity.id) {
+        return { status: 200, statusText: "ignored: different attempt" };
+      }
+
+      await db.payment.updateMany({
+        where: { id: payment.id, status: "PENDING" },
+        data: { status: "FAILED" },
+      });
       return { status: 200, statusText: "recorded failure" };
     }
 
     if (event.event !== "payment.captured") return { status: 200, statusText: "ignored" };
 
     const paymentEntity = event.payload?.payment?.entity;
-    const orderEntity = event.payload?.order?.entity;
     if (!paymentEntity?.order_id) return { status: 200, statusText: "no order id" };
 
     const payment = await db.payment.findUnique({ where: { razorpayOrderId: paymentEntity.order_id } });
     if (!payment || payment.status === "SUCCESS") {
       return { status: 200, statusText: "already processed or not found" };
     }
+
+    // Independently fetch the Razorpay order using server-side credentials
+    const orderFetch = await fetchRazorpayOrder(paymentEntity.order_id, TEST_KEY_ID, TEST_KEY_SECRET);
+    if (!orderFetch.ok) {
+      const retryStatus = orderFetch.status >= 500 ? 502 : 400;
+      return { status: retryStatus, error: orderFetch.error };
+    }
+    const orderEntity = orderFetch.data;
 
     const validation = await validateWebhookPayment({
       payment,
@@ -316,7 +367,6 @@ async function runTestSuite() {
     });
 
     if (!validation.valid) {
-      // Do NOT mutate to FAILED on validation mismatch; safely reject event
       return { status: 400, error: validation.error };
     }
 
@@ -391,7 +441,7 @@ async function runTestSuite() {
   }
 
   // -------------------------------------------------------------
-  // Scenario 2: Invalid signature (rejected, payment remains PENDING)
+  // Scenario 2: Invalid signature
   // -------------------------------------------------------------
   console.log("2. Testing invalid signature rejection & PENDING payment preserved...");
   {
@@ -423,7 +473,7 @@ async function runTestSuite() {
     assert.match(res.error || "", /Invalid signature/i);
 
     const updated = await db.payment.findUnique({ where: { razorpayOrderId: orderId } });
-    assert.equal(updated?.status, "PENDING"); // Preserved in PENDING to prevent DoS
+    assert.equal(updated?.status, "PENDING");
     console.log("   ✓ Verified: invalid signature rejected with 400, payment remains PENDING.\n");
   }
 
@@ -433,7 +483,7 @@ async function runTestSuite() {
   console.log("3. Testing wrong/consumed payment ID rejection...");
   {
     const orderId = "order_scen3_123456";
-    const consumedPaymentId = "pay_scen1_123456"; // already used in Scenario 1
+    const consumedPaymentId = "pay_scen1_123456";
     const userId = "usr_scen3";
     const sig = computeSignature(orderId, consumedPaymentId, TEST_KEY_SECRET);
 
@@ -460,7 +510,7 @@ async function runTestSuite() {
     assert.match(res.error || "", /already consumed/i);
 
     const updated = await db.payment.findUnique({ where: { razorpayOrderId: orderId } });
-    assert.equal(updated?.status, "PENDING"); // DoS protected
+    assert.equal(updated?.status, "PENDING");
     console.log("   ✓ Verified: already-consumed payment ID rejected with 409, payment remains PENDING.\n");
   }
 
@@ -493,7 +543,7 @@ async function runTestSuite() {
       amount: 59900,
       currency: "INR",
       status: "captured",
-      order_id: gatewayOrderId, // Mismatch with submitted and server orderId
+      order_id: gatewayOrderId,
       captured: true,
       notes: { userId },
     });
@@ -509,12 +559,12 @@ async function runTestSuite() {
     assert.match(res.error || "", /does not belong to this order/i);
 
     const updated = await db.payment.findUnique({ where: { razorpayOrderId: orderId } });
-    assert.equal(updated?.status, "PENDING"); // DoS protected
+    assert.equal(updated?.status, "PENDING");
     console.log("   ✓ Verified: mismatched gateway order ID rejected with 400, payment remains PENDING.\n");
   }
 
   // -------------------------------------------------------------
-  // Scenario 5: Wrong amount (paise mismatch)
+  // Scenario 5: Wrong amount (tampered paise)
   // -------------------------------------------------------------
   console.log("5. Testing wrong amount mismatch (tampered paise)...");
   {
@@ -526,7 +576,7 @@ async function runTestSuite() {
     db.payments.push({
       id: "pay_rec_5",
       userId,
-      amount: 59900, // Expected Rs 599
+      amount: 59900,
       currency: "INR",
       status: "PENDING",
       razorpayOrderId: orderId,
@@ -538,7 +588,7 @@ async function runTestSuite() {
     mockGatewayPayments.set(paymentId, {
       id: paymentId,
       entity: "payment",
-      amount: 100, // Attacker paid only 100 paise (Rs 1)
+      amount: 100,
       currency: "INR",
       status: "captured",
       order_id: orderId,
@@ -557,7 +607,7 @@ async function runTestSuite() {
     assert.match(res.error || "", /amount mismatch/i);
 
     const updated = await db.payment.findUnique({ where: { razorpayOrderId: orderId } });
-    assert.equal(updated?.status, "PENDING"); // DoS protected
+    assert.equal(updated?.status, "PENDING");
     console.log("   ✓ Verified: amount mismatch detected, rejected with 400, payment remains PENDING.\n");
   }
 
@@ -587,7 +637,7 @@ async function runTestSuite() {
       id: paymentId,
       entity: "payment",
       amount: 59900,
-      currency: "USD", // Mismatched currency
+      currency: "USD",
       status: "captured",
       order_id: orderId,
       captured: true,
@@ -605,7 +655,7 @@ async function runTestSuite() {
     assert.match(res.error || "", /currency mismatch/i);
 
     const updated = await db.payment.findUnique({ where: { razorpayOrderId: orderId } });
-    assert.equal(updated?.status, "PENDING"); // DoS protected
+    assert.equal(updated?.status, "PENDING");
     console.log("   ✓ Verified: currency mismatch rejected with 400, payment remains PENDING.\n");
   }
 
@@ -636,7 +686,7 @@ async function runTestSuite() {
       entity: "payment",
       amount: 59900,
       currency: "INR",
-      status: "authorized", // NOT captured!
+      status: "authorized",
       order_id: orderId,
       captured: false,
       notes: { userId },
@@ -653,7 +703,7 @@ async function runTestSuite() {
     assert.match(res.error || "", /not captured/i);
 
     const updated = await db.payment.findUnique({ where: { razorpayOrderId: orderId } });
-    assert.equal(updated?.status, "PENDING"); // DoS protected
+    assert.equal(updated?.status, "PENDING");
     console.log("   ✓ Verified: uncaptured payment rejected with 400, payment remains PENDING.\n");
   }
 
@@ -703,7 +753,6 @@ async function runTestSuite() {
       notes: { userId: legitimateUserId },
     });
 
-    // Attacker tries to verify User B's order
     const res = await simulateVerifyEndpoint({
       user: { id: attackerUserId, role: "USER" },
       orderId,
@@ -715,7 +764,7 @@ async function runTestSuite() {
     assert.match(res.error || "", /not authorized/i);
 
     const updated = await db.payment.findUnique({ where: { razorpayOrderId: orderId } });
-    assert.equal(updated?.status, "PENDING"); // Victim's payment remains PENDING
+    assert.equal(updated?.status, "PENDING");
     console.log("   ✓ Verified: attacker attempting to claim another user's order rejected with 403, victim's payment remains PENDING.\n");
   }
 
@@ -740,6 +789,7 @@ async function runTestSuite() {
       razorpayOrderId: orderId,
       razorpayPaymentId: null,
       planType: "CENTRE_STARTER",
+      user: { centreId: centreIdA },
       createdAt: new Date(),
     });
 
@@ -766,7 +816,6 @@ async function runTestSuite() {
       notes: { centreId: centreIdA },
     });
 
-    // Admin of Centre B tries to verify Centre A's order
     const res = await simulateVerifyEndpoint({
       user: { id: adminUserB, role: "CENTRE_ADMIN", centreId: centreIdB },
       orderId,
@@ -778,7 +827,7 @@ async function runTestSuite() {
     assert.match(res.error || "", /not authorized for this centre/i);
 
     const updated = await db.payment.findUnique({ where: { razorpayOrderId: orderId } });
-    assert.equal(updated?.status, "PENDING"); // Centre A payment preserved
+    assert.equal(updated?.status, "PENDING");
     console.log("   ✓ Verified: Centre B admin blocked from claiming Centre A order (403), Centre A payment remains PENDING.\n");
   }
 
@@ -812,7 +861,7 @@ async function runTestSuite() {
       status: "captured",
       order_id: orderId,
       captured: true,
-      notes: {}, // Missing userId!
+      notes: {},
     });
 
     mockGatewayOrders.set(orderId, {
@@ -824,7 +873,7 @@ async function runTestSuite() {
       currency: "INR",
       status: "paid",
       attempts: 1,
-      notes: {}, // Missing userId!
+      notes: {},
     });
 
     const res = await simulateVerifyEndpoint({
@@ -847,7 +896,7 @@ async function runTestSuite() {
   // -------------------------------------------------------------
   console.log("11. Testing duplicate browser verification idempotency...");
   {
-    const orderId = "order_scen1_123456"; // Already SUCCESS from Scenario 1
+    const orderId = "order_scen1_123456";
     const paymentId = "pay_scen1_123456";
     const userId = "usr_scen1";
     const sig = computeSignature(orderId, paymentId, TEST_KEY_SECRET);
@@ -864,7 +913,7 @@ async function runTestSuite() {
     assert.equal(res.status, 200);
     assert.equal(res.success, true);
     assert.equal(res.message, "Payment already verified");
-    assert.equal(db.grants.length, initialGrantCount); // No duplicate grants
+    assert.equal(db.grants.length, initialGrantCount);
     console.log("   ✓ Verified: duplicate browser verify returns 200 without creating duplicate grants.\n");
   }
 
@@ -889,6 +938,29 @@ async function runTestSuite() {
       createdAt: new Date(),
     });
 
+    mockGatewayPayments.set(paymentId, {
+      id: paymentId,
+      entity: "payment",
+      amount: 59900,
+      currency: "INR",
+      status: "captured",
+      order_id: orderId,
+      captured: true,
+      notes: { userId },
+    });
+
+    mockGatewayOrders.set(orderId, {
+      id: orderId,
+      entity: "order",
+      amount: 59900,
+      amount_paid: 59900,
+      amount_due: 0,
+      currency: "INR",
+      status: "paid",
+      attempts: 1,
+      notes: { userId },
+    });
+
     const webhookPayload = JSON.stringify({
       event: "payment.captured",
       payload: {
@@ -909,18 +981,16 @@ async function runTestSuite() {
 
     const sig = computeWebhookSignature(webhookPayload, TEST_WEBHOOK_SECRET);
 
-    // First delivery
     const res1 = await simulateWebhookEndpoint(webhookPayload, sig);
     assert.equal(res1.status, 200);
     assert.equal(res1.statusText, "ok");
 
     const grantCountAfterFirst = db.grants.length;
 
-    // Second delivery (duplicate retry from Razorpay)
     const res2 = await simulateWebhookEndpoint(webhookPayload, sig);
     assert.equal(res2.status, 200);
     assert.equal(res2.statusText, "already processed or not found");
-    assert.equal(db.grants.length, grantCountAfterFirst); // No duplicate grants
+    assert.equal(db.grants.length, grantCountAfterFirst);
     console.log("   ✓ Verified: duplicate webhook delivery safely yields with 200.\n");
   }
 
@@ -990,7 +1060,6 @@ async function runTestSuite() {
 
     const initialGrantCount = db.grants.length;
 
-    // Run both concurrently
     const [verifyRes, webhookRes] = await Promise.all([
       simulateVerifyEndpoint({
         user: { id: userId, role: "USER" },
@@ -1003,7 +1072,6 @@ async function runTestSuite() {
 
     assert.equal(verifyRes.status, 200);
     assert.equal(webhookRes.status, 200);
-    // Exactly 1 new grant created
     assert.equal(db.grants.length, initialGrantCount + 1);
     console.log("   ✓ Verified: concurrent verify and webhook race safely resolved (exactly 1 grant).\n");
   }
@@ -1053,7 +1121,6 @@ async function runTestSuite() {
       notes: { userId },
     });
 
-    // Induce simulated failure
     db.failFulfillment = true;
     let threw = false;
     try {
@@ -1069,7 +1136,6 @@ async function runTestSuite() {
     db.failFulfillment = false;
 
     assert.equal(threw, true);
-    // Verify payment was NOT left in SUCCESS state with no access grants
     const payment = await db.payment.findUnique({ where: { razorpayOrderId: orderId } });
     assert.notEqual(payment?.status, "SUCCESS");
     console.log("   ✓ Verified: database error rolls back atomically, no partial/inconsistent state.\n");
@@ -1086,7 +1152,6 @@ async function runTestSuite() {
     const userId = "usr_scen15";
     const forgedSig = "completely_invalid_forged_signature_hex";
 
-    // Set payment to already SUCCESS
     db.payments.push({
       id: "pay_rec_15",
       userId,
@@ -1099,7 +1164,6 @@ async function runTestSuite() {
       createdAt: new Date(),
     });
 
-    // An attacker or flaky client sends verify call with bad signature for the SUCCESS order
     const res = await simulateVerifyEndpoint({
       user: { id: userId, role: "USER" },
       orderId,
@@ -1113,14 +1177,12 @@ async function runTestSuite() {
 
     const paymentAfter = await db.payment.findUnique({ where: { razorpayOrderId: orderId } });
     assert.equal(paymentAfter?.status, "SUCCESS");
-    assert.equal(paymentAfter?.razorpayPaymentId, realPaymentId); // Real ID preserved
+    assert.equal(paymentAfter?.razorpayPaymentId, realPaymentId);
     console.log("   ✓ Verified: existing SUCCESS payment is never downgraded to FAILED on invalid call.\n");
   }
 
   // -------------------------------------------------------------
   // Scenario 16: Denial of Service Protection
-  // An attacker submits an invalid signature with a victim's PENDING order ID.
-  // The request must be rejected, and the victim's payment must remain PENDING.
   // -------------------------------------------------------------
   console.log("16. Testing DoS Protection: invalid signature must not invalidate victim's PENDING payment...");
   {
@@ -1130,7 +1192,6 @@ async function runTestSuite() {
     const attackerUserId = "usr_attacker_malicious";
     const badSignature = "totally_forged_signature_by_attacker";
 
-    // Victim creates an order that is currently PENDING
     db.payments.push({
       id: "pay_rec_victim",
       userId: victimUserId,
@@ -1143,7 +1204,6 @@ async function runTestSuite() {
       createdAt: new Date(),
     });
 
-    // Attacker learns victim's orderId and attempts to invalidate it
     const res = await simulateVerifyEndpoint({
       user: { id: attackerUserId, role: "USER" },
       orderId: victimOrderId,
@@ -1151,11 +1211,9 @@ async function runTestSuite() {
       signature: badSignature,
     });
 
-    // 1. Request must be rejected
     assert.equal(res.status, 400);
     assert.match(res.error || "", /Invalid signature/i);
 
-    // 2. Critical: victim's payment MUST remain PENDING
     const victimPayment = await db.payment.findUnique({ where: { razorpayOrderId: victimOrderId } });
     assert.equal(victimPayment?.status, "PENDING");
     assert.equal(victimPayment?.userId, victimUserId);
@@ -1163,8 +1221,687 @@ async function runTestSuite() {
     console.log("   ✓ Verified: attacker's forged signature rejected with 400; victim's payment strictly preserved in PENDING state (DoS prevented).\n");
   }
 
+  // =============================================================
+  // FIX 6.1 ADDITIONAL TEST SCENARIOS
+  // =============================================================
+
+  // -------------------------------------------------------------
+  // Scenario 17: Centre A admin attempting to verify Centre B payment
+  // -------------------------------------------------------------
+  console.log("17. Testing Centre A admin attempting to verify Centre B payment...");
+  {
+    const orderId = "order_scen17_centreB";
+    const paymentId = "pay_scen17_centreB";
+    const centreIdA = "centre_A_authorized";
+    const centreIdB = "centre_B_victim";
+    const adminUserA = "admin_user_centreA";
+    const sig = computeSignature(orderId, paymentId, TEST_KEY_SECRET);
+
+    db.payments.push({
+      id: "pay_rec_17",
+      userId: "admin_user_centreB",
+      amount: 2499900,
+      currency: "INR",
+      status: "PENDING",
+      razorpayOrderId: orderId,
+      razorpayPaymentId: null,
+      planType: "CENTRE_STARTER",
+      user: { centreId: centreIdB },
+      createdAt: new Date(),
+    });
+
+    mockGatewayPayments.set(paymentId, {
+      id: paymentId,
+      entity: "payment",
+      amount: 2499900,
+      currency: "INR",
+      status: "captured",
+      order_id: orderId,
+      captured: true,
+      notes: { centreId: centreIdB },
+    });
+
+    mockGatewayOrders.set(orderId, {
+      id: orderId,
+      entity: "order",
+      amount: 2499900,
+      amount_paid: 2499900,
+      amount_due: 0,
+      currency: "INR",
+      status: "paid",
+      attempts: 1,
+      notes: { centreId: centreIdB },
+    });
+
+    const res = await simulateVerifyEndpoint({
+      user: { id: adminUserA, role: "CENTRE_ADMIN", centreId: centreIdA },
+      orderId,
+      paymentId,
+      signature: sig,
+    });
+
+    assert.equal(res.status, 403);
+    assert.match(res.error || "", /not authorized for this centre/i);
+
+    const paymentAfter = await db.payment.findUnique({ where: { razorpayOrderId: orderId } });
+    assert.equal(paymentAfter?.status, "PENDING");
+    console.log("   ✓ Verified: Centre A admin rejected with 403; Centre B payment remains PENDING.\n");
+  }
+
+  // -------------------------------------------------------------
+  // Scenario 18: SUPER_ADMIN with inconsistent centre attribution
+  // -------------------------------------------------------------
+  console.log("18. Testing SUPER_ADMIN with inconsistent centre attribution...");
+  {
+    const orderId = "order_scen18_inconsistent";
+    const paymentId = "pay_scen18_inconsistent";
+    const superAdmin = "super_admin_user";
+    const sig = computeSignature(orderId, paymentId, TEST_KEY_SECRET);
+
+    db.payments.push({
+      id: "pay_rec_18",
+      userId: "admin_original",
+      amount: 2499900,
+      currency: "INR",
+      status: "PENDING",
+      razorpayOrderId: orderId,
+      razorpayPaymentId: null,
+      planType: "CENTRE_STARTER",
+      user: { centreId: "centre_original_111" }, // Local record centre
+      createdAt: new Date(),
+    });
+
+    mockGatewayPayments.set(paymentId, {
+      id: paymentId,
+      entity: "payment",
+      amount: 2499900,
+      currency: "INR",
+      status: "captured",
+      order_id: orderId,
+      captured: true,
+      notes: { centreId: "centre_conflicting_222" }, // Conflicting order notes
+    });
+
+    mockGatewayOrders.set(orderId, {
+      id: orderId,
+      entity: "order",
+      amount: 2499900,
+      amount_paid: 2499900,
+      amount_due: 0,
+      currency: "INR",
+      status: "paid",
+      attempts: 1,
+      notes: { centreId: "centre_conflicting_222" }, // Conflicting order notes
+    });
+
+    const res = await simulateVerifyEndpoint({
+      user: { id: superAdmin, role: "SUPER_ADMIN" },
+      orderId,
+      paymentId,
+      signature: sig,
+    });
+
+    assert.equal(res.status, 400);
+    assert.match(res.error || "", /attribution mismatch/i);
+
+    const paymentAfter = await db.payment.findUnique({ where: { razorpayOrderId: orderId } });
+    assert.equal(paymentAfter?.status, "PENDING");
+    console.log("   ✓ Verified: SUPER_ADMIN cannot bypass inconsistent centre attribution (rejected with 400).\n");
+  }
+
+  // -------------------------------------------------------------
+  // Scenario 19: SUCCESS shortcut for an unrelated centre admin
+  // -------------------------------------------------------------
+  console.log("19. Testing SUCCESS shortcut for an unrelated centre admin...");
+  {
+    const orderId = "order_scen19_success_shortcut";
+    const paymentId = "pay_scen19_success_shortcut";
+    const centreIdA = "centre_A_legit";
+    const centreIdB = "centre_B_unrelated";
+    const adminUserB = "admin_user_B_unrelated";
+
+    // Payment is already SUCCESS for Centre A
+    db.payments.push({
+      id: "pay_rec_19",
+      userId: "admin_user_A",
+      amount: 2499900,
+      currency: "INR",
+      status: "SUCCESS",
+      razorpayOrderId: orderId,
+      razorpayPaymentId: paymentId,
+      planType: "CENTRE_STARTER",
+      centreSubscription: { centreId: centreIdA },
+      user: { centreId: centreIdA },
+      createdAt: new Date(),
+    });
+
+    // Unrelated Centre B admin calls verify on this completed order
+    const res = await simulateVerifyEndpoint({
+      user: { id: adminUserB, role: "CENTRE_ADMIN", centreId: centreIdB },
+      orderId,
+      paymentId,
+      signature: "any_sig",
+    });
+
+    assert.equal(res.status, 403);
+    assert.match(res.error || "", /not authorized for this centre/i);
+    console.log("   ✓ Verified: SUCCESS shortcut strictly blocks unrelated centre admin (rejected with 403).\n");
+  }
+
+  // -------------------------------------------------------------
+  // Scenario 20: Webhook amount mismatch
+  // -------------------------------------------------------------
+  console.log("20. Testing Webhook amount mismatch (payment entity vs server payment)...");
+  {
+    const orderId = "order_scen20_amount_mismatch";
+    const paymentId = "pay_scen20_amount_mismatch";
+    const userId = "usr_scen20";
+
+    db.payments.push({
+      id: "pay_rec_20",
+      userId,
+      amount: 59900, // Rs 599
+      currency: "INR",
+      status: "PENDING",
+      razorpayOrderId: orderId,
+      razorpayPaymentId: null,
+      planType: "ALL_MODULES",
+      createdAt: new Date(),
+    });
+
+    mockGatewayOrders.set(orderId, {
+      id: orderId,
+      entity: "order",
+      amount: 59900,
+      amount_paid: 59900,
+      amount_due: 0,
+      currency: "INR",
+      status: "paid",
+      attempts: 1,
+      notes: { userId },
+    });
+
+    const webhookPayload = JSON.stringify({
+      event: "payment.captured",
+      payload: {
+        payment: {
+          entity: {
+            id: paymentId,
+            entity: "payment",
+            amount: 100, // Attacker paid only 100 paise
+            currency: "INR",
+            status: "captured",
+            order_id: orderId,
+            captured: true,
+            notes: { userId },
+          },
+        },
+      },
+    });
+
+    const sig = computeWebhookSignature(webhookPayload, TEST_WEBHOOK_SECRET);
+    const res = await simulateWebhookEndpoint(webhookPayload, sig);
+
+    assert.equal(res.status, 400);
+    assert.match(res.error || "", /amount mismatch/i);
+
+    const paymentAfter = await db.payment.findUnique({ where: { razorpayOrderId: orderId } });
+    assert.equal(paymentAfter?.status, "PENDING");
+    console.log("   ✓ Verified: webhook payment amount mismatch rejected with 400.\n");
+  }
+
+  // -------------------------------------------------------------
+  // Scenario 21: Webhook order amount mismatch
+  // -------------------------------------------------------------
+  console.log("21. Testing Webhook order amount mismatch (fetched order vs server payment)...");
+  {
+    const orderId = "order_scen21_order_amount_mismatch";
+    const paymentId = "pay_scen21_order_amount_mismatch";
+    const userId = "usr_scen21";
+
+    db.payments.push({
+      id: "pay_rec_21",
+      userId,
+      amount: 59900,
+      currency: "INR",
+      status: "PENDING",
+      razorpayOrderId: orderId,
+      razorpayPaymentId: null,
+      planType: "ALL_MODULES",
+      createdAt: new Date(),
+    });
+
+    mockGatewayOrders.set(orderId, {
+      id: orderId,
+      entity: "order",
+      amount: 29900, // Gateway order was for different amount!
+      amount_paid: 29900,
+      amount_due: 0,
+      currency: "INR",
+      status: "paid",
+      attempts: 1,
+      notes: { userId },
+    });
+
+    const webhookPayload = JSON.stringify({
+      event: "payment.captured",
+      payload: {
+        payment: {
+          entity: {
+            id: paymentId,
+            entity: "payment",
+            amount: 59900,
+            currency: "INR",
+            status: "captured",
+            order_id: orderId,
+            captured: true,
+            notes: { userId },
+          },
+        },
+      },
+    });
+
+    const sig = computeWebhookSignature(webhookPayload, TEST_WEBHOOK_SECRET);
+    const res = await simulateWebhookEndpoint(webhookPayload, sig);
+
+    assert.equal(res.status, 400);
+    assert.match(res.error || "", /amount mismatch/i);
+
+    const paymentAfter = await db.payment.findUnique({ where: { razorpayOrderId: orderId } });
+    assert.equal(paymentAfter?.status, "PENDING");
+    console.log("   ✓ Verified: fetched order amount mismatch rejected with 400.\n");
+  }
+
+  // -------------------------------------------------------------
+  // Scenario 22: Webhook notes mismatch
+  // -------------------------------------------------------------
+  console.log("22. Testing Webhook notes mismatch (payment notes vs order notes)...");
+  {
+    const orderId = "order_scen22_notes_mismatch";
+    const paymentId = "pay_scen22_notes_mismatch";
+
+    db.payments.push({
+      id: "pay_rec_22",
+      userId: "usr_scen22_legit",
+      amount: 59900,
+      currency: "INR",
+      status: "PENDING",
+      razorpayOrderId: orderId,
+      razorpayPaymentId: null,
+      planType: "ALL_MODULES",
+      createdAt: new Date(),
+    });
+
+    mockGatewayOrders.set(orderId, {
+      id: orderId,
+      entity: "order",
+      amount: 59900,
+      amount_paid: 59900,
+      amount_due: 0,
+      currency: "INR",
+      status: "paid",
+      attempts: 1,
+      notes: { userId: "usr_scen22_legit" },
+    });
+
+    const webhookPayload = JSON.stringify({
+      event: "payment.captured",
+      payload: {
+        payment: {
+          entity: {
+            id: paymentId,
+            entity: "payment",
+            amount: 59900,
+            currency: "INR",
+            status: "captured",
+            order_id: orderId,
+            captured: true,
+            notes: { userId: "usr_attacker_tampered" }, // Conflicting payment notes
+          },
+        },
+      },
+    });
+
+    const sig = computeWebhookSignature(webhookPayload, TEST_WEBHOOK_SECRET);
+    const res = await simulateWebhookEndpoint(webhookPayload, sig);
+
+    assert.equal(res.status, 400);
+    assert.match(res.error || "", /attribution mismatch/i);
+
+    const paymentAfter = await db.payment.findUnique({ where: { razorpayOrderId: orderId } });
+    assert.equal(paymentAfter?.status, "PENDING");
+    console.log("   ✓ Verified: conflicting payment entity notes rejected with 400.\n");
+  }
+
+  // -------------------------------------------------------------
+  // Scenario 23: Missing centre owner attribution
+  // -------------------------------------------------------------
+  console.log("23. Testing missing centre owner attribution (never fallback to 'system')...");
+  {
+    const orderId = "order_scen23_missing_centre_user";
+    const paymentId = "pay_scen23_missing_centre_user";
+
+    db.payments.push({
+      id: "pay_rec_23",
+      userId: null, // No userId on payment record
+      amount: 2499900,
+      currency: "INR",
+      status: "PENDING",
+      razorpayOrderId: orderId,
+      razorpayPaymentId: null,
+      planType: "CENTRE_STARTER",
+      createdAt: new Date(),
+    });
+
+    mockGatewayOrders.set(orderId, {
+      id: orderId,
+      entity: "order",
+      amount: 2499900,
+      amount_paid: 2499900,
+      amount_due: 0,
+      currency: "INR",
+      status: "paid",
+      attempts: 1,
+      notes: { centreId: "centre_valid_123" }, // Missing userId in notes!
+    });
+
+    const webhookPayload = JSON.stringify({
+      event: "payment.captured",
+      payload: {
+        payment: {
+          entity: {
+            id: paymentId,
+            entity: "payment",
+            amount: 2499900,
+            currency: "INR",
+            status: "captured",
+            order_id: orderId,
+            captured: true,
+            notes: { centreId: "centre_valid_123" }, // Missing userId in notes!
+          },
+        },
+      },
+    });
+
+    const sig = computeWebhookSignature(webhookPayload, TEST_WEBHOOK_SECRET);
+    const res = await simulateWebhookEndpoint(webhookPayload, sig);
+
+    assert.equal(res.status, 400);
+    assert.match(res.error || "", /Missing centre owner attribution/i);
+
+    const paymentAfter = await db.payment.findUnique({ where: { razorpayOrderId: orderId } });
+    assert.equal(paymentAfter?.status, "PENDING");
+    console.log("   ✓ Verified: missing centre user attribution rejected with 400 (never falls back to 'system').\n");
+  }
+
+  // -------------------------------------------------------------
+  // Scenario 24: payment.failed event followed by payment.captured event
+  // -------------------------------------------------------------
+  console.log("24. Testing payment.failed event followed by payment.captured event...");
+  {
+    const orderId = "order_scen24_multi_attempt";
+    const failedPaymentId = "pay_scen24_attempt1_failed";
+    const successfulPaymentId = "pay_scen24_attempt2_captured";
+    const userId = "usr_scen24";
+
+    db.payments.push({
+      id: "pay_rec_24",
+      userId,
+      amount: 59900,
+      currency: "INR",
+      status: "PENDING",
+      razorpayOrderId: orderId,
+      razorpayPaymentId: null,
+      planType: "ALL_MODULES",
+      createdAt: new Date(),
+    });
+
+    // Gateway order is valid
+    mockGatewayOrders.set(orderId, {
+      id: orderId,
+      entity: "order",
+      amount: 59900,
+      amount_paid: 59900,
+      amount_due: 0,
+      currency: "INR",
+      status: "paid",
+      attempts: 2,
+      notes: { userId },
+    });
+
+    mockGatewayPayments.set(successfulPaymentId, {
+      id: successfulPaymentId,
+      entity: "payment",
+      amount: 59900,
+      currency: "INR",
+      status: "captured",
+      order_id: orderId,
+      captured: true,
+      notes: { userId },
+    });
+
+    // 1. Attempt 1 fails: payment.failed event arrives
+    const failedPayload = JSON.stringify({
+      event: "payment.failed",
+      payload: {
+        payment: {
+          entity: {
+            id: failedPaymentId,
+            entity: "payment",
+            amount: 59900,
+            currency: "INR",
+            status: "failed",
+            order_id: orderId,
+          },
+        },
+      },
+    });
+    const failedSig = computeWebhookSignature(failedPayload, TEST_WEBHOOK_SECRET);
+    const failedRes = await simulateWebhookEndpoint(failedPayload, failedSig);
+    assert.equal(failedRes.status, 200);
+
+    // 2. Attempt 2 succeeds: payment.captured event arrives
+    const capturedPayload = JSON.stringify({
+      event: "payment.captured",
+      payload: {
+        payment: {
+          entity: {
+            id: successfulPaymentId,
+            entity: "payment",
+            amount: 59900,
+            currency: "INR",
+            status: "captured",
+            order_id: orderId,
+            captured: true,
+            notes: { userId },
+          },
+        },
+      },
+    });
+    const capturedSig = computeWebhookSignature(capturedPayload, TEST_WEBHOOK_SECRET);
+    const capturedRes = await simulateWebhookEndpoint(capturedPayload, capturedSig);
+
+    assert.equal(capturedRes.status, 200);
+    assert.equal(capturedRes.statusText, "ok");
+
+    const paymentAfter = await db.payment.findUnique({ where: { razorpayOrderId: orderId } });
+    assert.equal(paymentAfter?.status, "SUCCESS");
+    assert.equal(paymentAfter?.razorpayPaymentId, successfulPaymentId);
+    console.log("   ✓ Verified: failed attempt followed by captured attempt fulfills cleanly into SUCCESS.\n");
+  }
+
+  // -------------------------------------------------------------
+  // Scenario 25: payment.captured event followed by delayed payment.failed event
+  // -------------------------------------------------------------
+  console.log("25. Testing payment.captured event followed by delayed payment.failed event...");
+  {
+    const orderId = "order_scen25_delayed_failure";
+    const failedPaymentId = "pay_scen25_old_attempt_failed";
+    const successfulPaymentId = "pay_scen25_new_attempt_captured";
+    const userId = "usr_scen25";
+
+    db.payments.push({
+      id: "pay_rec_25",
+      userId,
+      amount: 59900,
+      currency: "INR",
+      status: "PENDING",
+      razorpayOrderId: orderId,
+      razorpayPaymentId: null,
+      planType: "ALL_MODULES",
+      createdAt: new Date(),
+    });
+
+    mockGatewayOrders.set(orderId, {
+      id: orderId,
+      entity: "order",
+      amount: 59900,
+      amount_paid: 59900,
+      amount_due: 0,
+      currency: "INR",
+      status: "paid",
+      attempts: 2,
+      notes: { userId },
+    });
+
+    mockGatewayPayments.set(successfulPaymentId, {
+      id: successfulPaymentId,
+      entity: "payment",
+      amount: 59900,
+      currency: "INR",
+      status: "captured",
+      order_id: orderId,
+      captured: true,
+      notes: { userId },
+    });
+
+    // 1. payment.captured arrives first
+    const capturedPayload = JSON.stringify({
+      event: "payment.captured",
+      payload: {
+        payment: {
+          entity: {
+            id: successfulPaymentId,
+            entity: "payment",
+            amount: 59900,
+            currency: "INR",
+            status: "captured",
+            order_id: orderId,
+            captured: true,
+            notes: { userId },
+          },
+        },
+      },
+    });
+    const capturedSig = computeWebhookSignature(capturedPayload, TEST_WEBHOOK_SECRET);
+    const capturedRes = await simulateWebhookEndpoint(capturedPayload, capturedSig);
+    assert.equal(capturedRes.status, 200);
+
+    const paymentAfterCapture = await db.payment.findUnique({ where: { razorpayOrderId: orderId } });
+    assert.equal(paymentAfterCapture?.status, "SUCCESS");
+
+    // 2. Delayed payment.failed arrives for the older attempt
+    const delayedFailedPayload = JSON.stringify({
+      event: "payment.failed",
+      payload: {
+        payment: {
+          entity: {
+            id: failedPaymentId,
+            entity: "payment",
+            amount: 59900,
+            currency: "INR",
+            status: "failed",
+            order_id: orderId,
+          },
+        },
+      },
+    });
+    const failedSig = computeWebhookSignature(delayedFailedPayload, TEST_WEBHOOK_SECRET);
+    const failedRes = await simulateWebhookEndpoint(delayedFailedPayload, failedSig);
+
+    assert.equal(failedRes.status, 200);
+    assert.equal(failedRes.statusText, "ignored: payment already successful");
+
+    // Must remain SUCCESS
+    const paymentFinal = await db.payment.findUnique({ where: { razorpayOrderId: orderId } });
+    assert.equal(paymentFinal?.status, "SUCCESS");
+    assert.equal(paymentFinal?.razorpayPaymentId, successfulPaymentId);
+    console.log("   ✓ Verified: delayed payment.failed event safely ignored without downgrading SUCCESS payment.\n");
+  }
+
+  // -------------------------------------------------------------
+  // Scenario 26: Temporary Razorpay API failure followed by successful webhook retry
+  // -------------------------------------------------------------
+  console.log("26. Testing temporary Razorpay API failure followed by successful webhook retry...");
+  {
+    const orderId = "order_scen26_retry_flow";
+    const paymentId = "pay_scen26_retry_flow";
+    const userId = "usr_scen26";
+
+    db.payments.push({
+      id: "pay_rec_26",
+      userId,
+      amount: 59900,
+      currency: "INR",
+      status: "PENDING",
+      razorpayOrderId: orderId,
+      razorpayPaymentId: null,
+      planType: "ALL_MODULES",
+      createdAt: new Date(),
+    });
+
+    mockGatewayOrders.set(orderId, {
+      id: orderId,
+      entity: "order",
+      amount: 59900,
+      amount_paid: 59900,
+      amount_due: 0,
+      currency: "INR",
+      status: "paid",
+      attempts: 1,
+      notes: { userId },
+    });
+
+    const webhookPayload = JSON.stringify({
+      event: "payment.captured",
+      payload: {
+        payment: {
+          entity: {
+            id: paymentId,
+            entity: "payment",
+            amount: 59900,
+            currency: "INR",
+            status: "captured",
+            order_id: orderId,
+            captured: true,
+            notes: { userId },
+          },
+        },
+      },
+    });
+    const sig = computeWebhookSignature(webhookPayload, TEST_WEBHOOK_SECRET);
+
+    // 1. First webhook delivery: gateway returns 502 Bad Gateway
+    failNextOrderFetch = true;
+    const res1 = await simulateWebhookEndpoint(webhookPayload, sig);
+    assert.equal(res1.status, 502); // Preserves retry behavior!
+
+    // Payment must remain PENDING (not marked FAILED due to transient gateway error)
+    const paymentPending = await db.payment.findUnique({ where: { razorpayOrderId: orderId } });
+    assert.equal(paymentPending?.status, "PENDING");
+
+    // 2. Razorpay retries webhook delivery when gateway is healthy
+    const res2 = await simulateWebhookEndpoint(webhookPayload, sig);
+    assert.equal(res2.status, 200);
+    assert.equal(res2.statusText, "ok");
+
+    const paymentSuccess = await db.payment.findUnique({ where: { razorpayOrderId: orderId } });
+    assert.equal(paymentSuccess?.status, "SUCCESS");
+    console.log("   ✓ Verified: transient gateway failure returns 502, subsequent retry succeeds cleanly into SUCCESS.\n");
+  }
+
   console.log("=================================================");
-  console.log("ALL 16 FIX 6 VERIFICATION TEST SCENARIOS PASSED!");
+  console.log("ALL 26 FIX 6 & FIX 6.1 TEST SCENARIOS PASSED!");
   console.log("=================================================");
 }
 

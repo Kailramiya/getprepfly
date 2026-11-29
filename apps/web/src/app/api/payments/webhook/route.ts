@@ -3,6 +3,7 @@ import { db } from "@/lib/db";
 import { fulfillPayment } from "@/lib/access";
 import {
   verifyWebhookSignature,
+  fetchRazorpayOrder,
   validateWebhookPayment,
 } from "@/lib/razorpay-verification";
 
@@ -32,13 +33,34 @@ export async function POST(req: NextRequest) {
   // Handle gateway-confirmed payment failure from Razorpay
   if (event.event === "payment.failed") {
     const paymentEntity = event.payload?.payment?.entity;
-    if (paymentEntity?.order_id) {
-      // Mark as FAILED only if currently PENDING (never downgrade an already SUCCESS payment)
-      await db.payment.updateMany({
-        where: { razorpayOrderId: paymentEntity.order_id, status: "PENDING" },
-        data: { status: "FAILED" },
-      });
+    if (!paymentEntity?.order_id) {
+      return NextResponse.json({ status: "ignored: no order id" });
     }
+
+    const payment = await db.payment.findUnique({
+      where: { razorpayOrderId: paymentEntity.order_id },
+    });
+
+    if (!payment) {
+      return NextResponse.json({ status: "ignored: order not found" });
+    }
+
+    // CRITICAL: An older failure event must NEVER overwrite an already captured/successful payment.
+    if (payment.status === "SUCCESS") {
+      return NextResponse.json({ status: "ignored: payment already successful" });
+    }
+
+    // If local payment was already associated with a different successful payment ID, ignore failure
+    if (payment.razorpayPaymentId && payment.razorpayPaymentId !== paymentEntity.id) {
+      return NextResponse.json({ status: "ignored: different attempt" });
+    }
+
+    // Only update if currently PENDING
+    await db.payment.updateMany({
+      where: { id: payment.id, status: "PENDING" },
+      data: { status: "FAILED" },
+    });
+
     return NextResponse.json({ status: "recorded failure" });
   }
 
@@ -47,21 +69,39 @@ export async function POST(req: NextRequest) {
   }
 
   const paymentEntity = event.payload?.payment?.entity;
-  const orderEntity = event.payload?.order?.entity;
-
   if (!paymentEntity || !paymentEntity.order_id) {
     return NextResponse.json({ status: "no order id" });
   }
 
   const payment = await db.payment.findUnique({
     where: { razorpayOrderId: paymentEntity.order_id },
+    include: {
+      user: { select: { centreId: true } },
+      centreSubscription: { select: { centreId: true } },
+    },
   });
 
   if (!payment || payment.status === "SUCCESS") {
     return NextResponse.json({ status: "already processed or not found" });
   }
 
-  // Validate payment entity, capture status, amount, currency, notes, and ownership
+  const keyId = process.env.RAZORPAY_KEY_ID;
+  const keySecret = process.env.RAZORPAY_KEY_SECRET;
+  if (!keyId || !keySecret) {
+    return NextResponse.json({ error: "Payment gateway credentials not configured" }, { status: 500 });
+  }
+
+  // Independently fetch the Razorpay order using server-side credentials
+  const orderFetch = await fetchRazorpayOrder(paymentEntity.order_id, keyId, keySecret);
+  if (!orderFetch.ok) {
+    console.error("[Razorpay Webhook Order Fetch Error]", orderFetch.error);
+    // Preserve webhook retry behavior: return 502 for transient gateway/network errors so Razorpay retries
+    const retryStatus = orderFetch.status >= 500 ? 502 : 400;
+    return NextResponse.json({ error: orderFetch.error }, { status: retryStatus });
+  }
+  const orderEntity = orderFetch.data;
+
+  // Validate payment entity, order entity, capture status, amount, currency, notes, and ownership
   const validation = await validateWebhookPayment({
     payment,
     paymentEntity,
