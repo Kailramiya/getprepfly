@@ -63,6 +63,7 @@ interface MockPayment {
   razorpayPaymentId: string | null;
   razorpaySignature?: string | null;
   planType: string | null;
+  couponCode?: string | null;
   createdAt: Date;
   user?: { centreId?: string | null } | null;
   centreSubscription?: { centreId?: string | null } | null;
@@ -96,6 +97,7 @@ class TestDb {
   grants: MockPaymentAccessGrant[] = [];
   accesses: MockModuleAccess[] = [];
   centreSubs: MockCentreSubscription[] = [];
+  coupons: Map<string, number> = new Map();
   failFulfillment: boolean = false;
 
   payment = {
@@ -136,15 +138,22 @@ class TestDb {
     const payment = this.payments.find((p) => p.id === paymentId);
     if (!payment) throw new Error("Payment not found");
 
+    // In Prisma/PostgreSQL, updateMany({ where: { id: paymentId, status: { not: "SUCCESS" } } })
+    // acts as an atomic conditional claim. If status is already SUCCESS, claim.count === 0.
     if (payment.status === "SUCCESS") {
       return { claimed: false, planType: payment.planType };
     }
 
-    // Atomic claim
+    // Atomic claim from any state that is NOT SUCCESS (e.g. PENDING or FAILED)
     payment.status = "SUCCESS";
     payment.razorpayPaymentId = gateway.razorpayPaymentId || payment.razorpayPaymentId;
     payment.razorpaySignature = gateway.razorpaySignature || payment.razorpaySignature;
     if (who.userId) payment.userId = who.userId;
+
+    if (payment.couponCode) {
+      const cur = this.coupons.get(payment.couponCode) || 0;
+      this.coupons.set(payment.couponCode, cur + 1);
+    }
 
     if (who.centreId) {
       this.centreSubs.push({
@@ -308,7 +317,11 @@ async function runTestSuite() {
   }
 
   // Helper simulating the hardened webhook endpoint
-  async function simulateWebhookEndpoint(bodyStr: string, signature: string) {
+  async function simulateWebhookEndpoint(
+    bodyStr: string,
+    signature: string,
+    hooks?: { beforeDbUpdate?: () => Promise<void> }
+  ) {
     if (!verifyWebhookSignature(bodyStr, signature, TEST_WEBHOOK_SECRET)) {
       return { status: 400, error: "Invalid signature" };
     }
@@ -332,6 +345,10 @@ async function runTestSuite() {
       // If local payment was already associated with a different successful payment ID, ignore failure
       if (payment.razorpayPaymentId && payment.razorpayPaymentId !== paymentEntity.id) {
         return { status: 200, statusText: "ignored: different attempt" };
+      }
+
+      if (hooks?.beforeDbUpdate) {
+        await hooks.beforeDbUpdate();
       }
 
       await db.payment.updateMany({
@@ -368,6 +385,10 @@ async function runTestSuite() {
 
     if (!validation.valid) {
       return { status: 400, error: validation.error };
+    }
+
+    if (hooks?.beforeDbUpdate) {
+      await hooks.beforeDbUpdate();
     }
 
     await db.fulfillPayment(payment.id, validation.orderOwner, {
@@ -1900,8 +1921,409 @@ async function runTestSuite() {
     console.log("   ✓ Verified: transient gateway failure returns 502, subsequent retry succeeds cleanly into SUCCESS.\n");
   }
 
+  // -------------------------------------------------------------
+  // Scenario 27: Concurrent payment.failed and payment.captured (failure update wins first)
+  // -------------------------------------------------------------
+  console.log("27. Testing concurrent payment.failed & payment.captured (controlled race: failure update wins first)...");
+  {
+    const orderId = "order_scen27_race_fail_first";
+    const failedPaymentId = "pay_scen27_failed";
+    const capturedPaymentId = "pay_scen27_captured";
+    const userId = "usr_scen27";
+    const couponCode = "DISCOUNT20";
+
+    db.payments.push({
+      id: "pay_rec_27",
+      userId,
+      amount: 47900,
+      currency: "INR",
+      status: "PENDING",
+      razorpayOrderId: orderId,
+      razorpayPaymentId: null,
+      planType: "ALL_MODULES",
+      couponCode,
+      createdAt: new Date(),
+    });
+
+    mockGatewayOrders.set(orderId, {
+      id: orderId,
+      entity: "order",
+      amount: 47900,
+      amount_paid: 47900,
+      amount_due: 0,
+      currency: "INR",
+      status: "paid",
+      attempts: 2,
+      notes: { userId },
+    });
+
+    mockGatewayPayments.set(capturedPaymentId, {
+      id: capturedPaymentId,
+      entity: "payment",
+      amount: 47900,
+      currency: "INR",
+      status: "captured",
+      order_id: orderId,
+      captured: true,
+      notes: { userId },
+    });
+
+    const failedPayload = JSON.stringify({
+      event: "payment.failed",
+      payload: {
+        payment: {
+          entity: {
+            id: failedPaymentId,
+            entity: "payment",
+            amount: 47900,
+            currency: "INR",
+            status: "failed",
+            order_id: orderId,
+          },
+        },
+      },
+    });
+    const failedSig = computeWebhookSignature(failedPayload, TEST_WEBHOOK_SECRET);
+
+    const capturedPayload = JSON.stringify({
+      event: "payment.captured",
+      payload: {
+        payment: {
+          entity: {
+            id: capturedPaymentId,
+            entity: "payment",
+            amount: 47900,
+            currency: "INR",
+            status: "captured",
+            order_id: orderId,
+            captured: true,
+            notes: { userId },
+          },
+        },
+      },
+    });
+    const capturedSig = computeWebhookSignature(capturedPayload, TEST_WEBHOOK_SECRET);
+
+    const initialGrants = db.grants.length;
+    const initialAccesses = db.accesses.length;
+
+    // Controlled synchronization latches
+    let capturedEntered = false;
+    let releaseCapturedUpdate: () => void;
+    const capturedBarrier = new Promise<void>((resolve) => { releaseCapturedUpdate = resolve; });
+
+    // 1. Launch captured handler; pause right before DB update
+    const capturedPromise = simulateWebhookEndpoint(capturedPayload, capturedSig, {
+      beforeDbUpdate: async () => {
+        capturedEntered = true;
+        await capturedBarrier;
+      },
+    });
+
+    // Wait until captured handler has entered and fetched gateway order
+    while (!capturedEntered) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
+
+    // 2. Failure handler executes and commits first
+    const failRes = await simulateWebhookEndpoint(failedPayload, failedSig);
+    assert.equal(failRes.status, 200);
+
+    // Verify payment was temporarily marked FAILED
+    const paymentMid = await db.payment.findUnique({ where: { razorpayOrderId: orderId } });
+    assert.equal(paymentMid?.status, "FAILED");
+
+    // 3. Now release the captured handler to claim the payment
+    releaseCapturedUpdate!();
+    const capturedRes = await capturedPromise;
+    assert.equal(capturedRes.status, 200);
+
+    // 4. Verify ultimate outcome: SUCCESS status and exactly one entitlement grant
+    const paymentFinal = await db.payment.findUnique({ where: { razorpayOrderId: orderId } });
+    assert.equal(paymentFinal?.status, "SUCCESS");
+    assert.equal(paymentFinal?.razorpayPaymentId, capturedPaymentId);
+    assert.equal(db.grants.length, initialGrants + 1);
+    assert.equal(db.accesses.length, initialAccesses + 1);
+    assert.equal(db.coupons.get(couponCode), 1);
+    console.log("   ✓ Verified: failure-first race resolves with final SUCCESS, exactly 1 grant, 1 coupon increment.\n");
+  }
+
+  // -------------------------------------------------------------
+  // Scenario 28: Concurrent payment.failed and payment.captured (successful fulfillment wins first)
+  // -------------------------------------------------------------
+  console.log("28. Testing concurrent payment.failed & payment.captured (controlled race: fulfillment wins first)...");
+  {
+    const orderId = "order_scen28_race_success_first";
+    const failedPaymentId = "pay_scen28_failed";
+    const capturedPaymentId = "pay_scen28_captured";
+    const userId = "usr_scen28";
+    const couponCode = "DISCOUNT30";
+
+    db.payments.push({
+      id: "pay_rec_28",
+      userId,
+      amount: 41900,
+      currency: "INR",
+      status: "PENDING",
+      razorpayOrderId: orderId,
+      razorpayPaymentId: null,
+      planType: "ALL_MODULES",
+      couponCode,
+      createdAt: new Date(),
+    });
+
+    mockGatewayOrders.set(orderId, {
+      id: orderId,
+      entity: "order",
+      amount: 41900,
+      amount_paid: 41900,
+      amount_due: 0,
+      currency: "INR",
+      status: "paid",
+      attempts: 2,
+      notes: { userId },
+    });
+
+    mockGatewayPayments.set(capturedPaymentId, {
+      id: capturedPaymentId,
+      entity: "payment",
+      amount: 41900,
+      currency: "INR",
+      status: "captured",
+      order_id: orderId,
+      captured: true,
+      notes: { userId },
+    });
+
+    const failedPayload = JSON.stringify({
+      event: "payment.failed",
+      payload: {
+        payment: {
+          entity: {
+            id: failedPaymentId,
+            entity: "payment",
+            amount: 41900,
+            currency: "INR",
+            status: "failed",
+            order_id: orderId,
+          },
+        },
+      },
+    });
+    const failedSig = computeWebhookSignature(failedPayload, TEST_WEBHOOK_SECRET);
+
+    const capturedPayload = JSON.stringify({
+      event: "payment.captured",
+      payload: {
+        payment: {
+          entity: {
+            id: capturedPaymentId,
+            entity: "payment",
+            amount: 41900,
+            currency: "INR",
+            status: "captured",
+            order_id: orderId,
+            captured: true,
+            notes: { userId },
+          },
+        },
+      },
+    });
+    const capturedSig = computeWebhookSignature(capturedPayload, TEST_WEBHOOK_SECRET);
+
+    const initialGrants = db.grants.length;
+    const initialAccesses = db.accesses.length;
+
+    // Controlled synchronization latches
+    let failureEntered = false;
+    let releaseFailureUpdate: () => void;
+    const failureBarrier = new Promise<void>((resolve) => { releaseFailureUpdate = resolve; });
+
+    // 1. Launch failure handler; pause right before DB update
+    const failurePromise = simulateWebhookEndpoint(failedPayload, failedSig, {
+      beforeDbUpdate: async () => {
+        failureEntered = true;
+        await failureBarrier;
+      },
+    });
+
+    // Wait until failure handler has entered
+    while (!failureEntered) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
+
+    // 2. Successful fulfillment commits first
+    const capturedRes = await simulateWebhookEndpoint(capturedPayload, capturedSig);
+    assert.equal(capturedRes.status, 200);
+
+    const paymentMid = await db.payment.findUnique({ where: { razorpayOrderId: orderId } });
+    assert.equal(paymentMid?.status, "SUCCESS");
+
+    // 3. Release the failure handler
+    releaseFailureUpdate!();
+    const failRes = await failurePromise;
+    assert.equal(failRes.status, 200);
+
+    // 4. Verify outcome: Payment remains SUCCESS, never downgraded! Exactly 1 grant.
+    const paymentFinal = await db.payment.findUnique({ where: { razorpayOrderId: orderId } });
+    assert.equal(paymentFinal?.status, "SUCCESS");
+    assert.equal(paymentFinal?.razorpayPaymentId, capturedPaymentId);
+    assert.equal(db.grants.length, initialGrants + 1);
+    assert.equal(db.accesses.length, initialAccesses + 1);
+    assert.equal(db.coupons.get(couponCode), 1);
+    console.log("   ✓ Verified: success-first race preserves SUCCESS, prevents failure downgrade, exactly 1 grant.\n");
+  }
+
+  // -------------------------------------------------------------
+  // Scenario 29: Multiple (5x) concurrent duplicate payment.captured events
+  // -------------------------------------------------------------
+  console.log("29. Testing 5x concurrent duplicate payment.captured events (stress test)...");
+  {
+    const orderId = "order_scen29_5x_concurrent";
+    const paymentId = "pay_scen29_5x_concurrent";
+    const userId = "usr_scen29";
+    const couponCode = "COUPON5X";
+
+    db.payments.push({
+      id: "pay_rec_29",
+      userId,
+      amount: 59900,
+      currency: "INR",
+      status: "PENDING",
+      razorpayOrderId: orderId,
+      razorpayPaymentId: null,
+      planType: "ALL_MODULES",
+      couponCode,
+      createdAt: new Date(),
+    });
+
+    mockGatewayOrders.set(orderId, {
+      id: orderId,
+      entity: "order",
+      amount: 59900,
+      amount_paid: 59900,
+      amount_due: 0,
+      currency: "INR",
+      status: "paid",
+      attempts: 1,
+      notes: { userId },
+    });
+
+    mockGatewayPayments.set(paymentId, {
+      id: paymentId,
+      entity: "payment",
+      amount: 59900,
+      currency: "INR",
+      status: "captured",
+      order_id: orderId,
+      captured: true,
+      notes: { userId },
+    });
+
+    const webhookPayload = JSON.stringify({
+      event: "payment.captured",
+      payload: {
+        payment: {
+          entity: {
+            id: paymentId,
+            entity: "payment",
+            amount: 59900,
+            currency: "INR",
+            status: "captured",
+            order_id: orderId,
+            captured: true,
+            notes: { userId },
+          },
+        },
+      },
+    });
+    const sig = computeWebhookSignature(webhookPayload, TEST_WEBHOOK_SECRET);
+
+    const initialGrants = db.grants.length;
+    const initialAccesses = db.accesses.length;
+
+    // Fire 5 identical webhooks simultaneously
+    const results = await Promise.all([
+      simulateWebhookEndpoint(webhookPayload, sig),
+      simulateWebhookEndpoint(webhookPayload, sig),
+      simulateWebhookEndpoint(webhookPayload, sig),
+      simulateWebhookEndpoint(webhookPayload, sig),
+      simulateWebhookEndpoint(webhookPayload, sig),
+    ]);
+
+    // All 5 must succeed with HTTP 200
+    for (const res of results) {
+      assert.equal(res.status, 200);
+    }
+
+    // Exactly 1 new grant and 1 new module access created
+    assert.equal(db.grants.length, initialGrants + 1);
+    assert.equal(db.accesses.length, initialAccesses + 1);
+
+    // Coupon incremented exactly ONCE, NOT 5 times!
+    assert.equal(db.coupons.get(couponCode), 1);
+
+    const paymentFinal = await db.payment.findUnique({ where: { razorpayOrderId: orderId } });
+    assert.equal(paymentFinal?.status, "SUCCESS");
+    console.log("   ✓ Verified: 5x concurrent capture webhooks produce exactly 1 grant, 1 coupon increment, 0 duplicates.\n");
+  }
+
+  // -------------------------------------------------------------
+  // Scenario 30: Delayed payment.failed event after multiple captures
+  // -------------------------------------------------------------
+  console.log("30. Testing delayed payment.failed event after successful multi-attempt capture...");
+  {
+    const orderId = "order_scen30_delayed_fail_protection";
+    const failedAttemptId = "pay_scen30_attempt1_failed";
+    const successfulAttemptId = "pay_scen30_attempt2_successful";
+    const userId = "usr_scen30";
+    const couponCode = "PROTECT_COUPON";
+
+    db.payments.push({
+      id: "pay_rec_30",
+      userId,
+      amount: 59900,
+      currency: "INR",
+      status: "SUCCESS",
+      razorpayOrderId: orderId,
+      razorpayPaymentId: successfulAttemptId,
+      planType: "ALL_MODULES",
+      couponCode,
+      createdAt: new Date(),
+    });
+    db.coupons.set(couponCode, 1);
+
+    // An outdated webhook for attempt 1 arrives
+    const delayedFailedPayload = JSON.stringify({
+      event: "payment.failed",
+      payload: {
+        payment: {
+          entity: {
+            id: failedAttemptId,
+            entity: "payment",
+            amount: 59900,
+            currency: "INR",
+            status: "failed",
+            order_id: orderId,
+          },
+        },
+      },
+    });
+    const sig = computeWebhookSignature(delayedFailedPayload, TEST_WEBHOOK_SECRET);
+    const res = await simulateWebhookEndpoint(delayedFailedPayload, sig);
+
+    assert.equal(res.status, 200);
+    assert.equal(res.statusText, "ignored: payment already successful");
+
+    const paymentFinal = await db.payment.findUnique({ where: { razorpayOrderId: orderId } });
+    assert.equal(paymentFinal?.status, "SUCCESS");
+    assert.equal(paymentFinal?.razorpayPaymentId, successfulAttemptId);
+    assert.equal(db.coupons.get(couponCode), 1);
+    console.log("   ✓ Verified: delayed failure cannot downgrade SUCCESS payment or mutate coupon count.\n");
+  }
+
   console.log("=================================================");
-  console.log("ALL 26 FIX 6 & FIX 6.1 TEST SCENARIOS PASSED!");
+  console.log("ALL 30 FIX 6 & FIX 6.1 TEST SCENARIOS PASSED!");
   console.log("=================================================");
 }
 
