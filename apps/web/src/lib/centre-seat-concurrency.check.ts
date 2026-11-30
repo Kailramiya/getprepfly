@@ -1,7 +1,7 @@
 /**
  * apps/web/src/lib/centre-seat-concurrency.check.ts
  *
- * Real PostgreSQL Integration & Concurrency Test Suite for Fix 7, Fix 7.1, Fix 7.2 & Fix 7.3:
+ * Real PostgreSQL Integration & Concurrency Test Suite for Fix 7, Fix 7.1, Fix 7.2, Fix 7.3 & Fix 7.3.1:
  * Atomic Centre Student Seat Capacity Enforcement & Route-Level Integration Tests.
  *
  * Requirements Verified:
@@ -23,6 +23,7 @@
  * 16. Actual Route Handler: POST /api/auth/complete-profile: Two concurrent requests for final seat serialized under advisory lock (1 wins 200, 1 fails 403).
  * 17. Actual Route Handler: POST /api/auth/complete-profile: Expired email invitation does not attach student or grant seat.
  * 18. Actual Route Handler: POST /api/auth/complete-profile: Expired or already-used invite link rejected with 400.
+ * 19. Actual Route Handler: POST /api/auth/complete-profile: Invite link registration consumes only the invite link, leaving pending email invitations PENDING.
  */
 
 import assert from "node:assert/strict";
@@ -1504,8 +1505,92 @@ async function run() {
 
     console.log("  ✓ Already-used or expired invite link rejected with 400; zero seats granted.\n");
 
+    // --------------------------------------------------------------------------
+    // Test 19: Actual Route Handler: POST /api/auth/complete-profile (Invite Link Does Not Accept Email Invites)
+    // --------------------------------------------------------------------------
+    console.log("--- Test 19: Complete Profile Route: Invite Link Does Not Accept Unrelated Email Invitations ---");
+    await cleanDatabase();
+
+    const centre19 = await db.centre.create({
+      data: { name: "Test Centre 19", slug: "test-centre-19", email: "admin19@centre.com" },
+    });
+    await db.centreSubscription.create({
+      data: {
+        centreId: centre19.id,
+        planName: "Pro",
+        maxStudents: 5,
+        monthlyPrice: 500000,
+        status: "ACTIVE",
+      },
+    });
+
+    const user19 = await db.user.create({
+      data: { name: "CP Student 19", email: "student19@test.com", passwordHash: "h", role: "STUDENT" },
+    });
+
+    // Valid invite link
+    const link19 = await db.centreInviteLink.create({
+      data: {
+        centreId: centre19.id,
+        token: "token-cp-19",
+        expiresAt: new Date(Date.now() + 86400000),
+      },
+    });
+
+    // Multiple pending email invitations for the same email and centre
+    const invite19A = await db.centreInvitation.create({
+      data: {
+        centreId: centre19.id,
+        email: "student19@test.com",
+        status: "PENDING",
+        expiresAt: new Date(Date.now() + 86400000),
+      },
+    });
+    const invite19B = await db.centreInvitation.create({
+      data: {
+        centreId: centre19.id,
+        email: "student19@test.com",
+        status: "PENDING",
+        expiresAt: new Date(Date.now() + 172800000),
+      },
+    });
+
+    __setTestUser({ id: user19.id, role: "STUDENT", email: user19.email, name: user19.name });
+
+    const req19 = new NextRequest("http://localhost:3000/api/auth/complete-profile", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ phone: "+919876543299", inviteToken: "token-cp-19" }),
+    });
+
+    const res19 = await completeProfileHandler(req19);
+    assert.equal(res19.status, 200, "Complete profile via invite link must return 200");
+
+    // 1. Verify user attached to centre
+    const user19Db = await db.user.findUnique({ where: { id: user19.id } });
+    assert.equal(user19Db?.centreId, centre19.id, "User must be attached to centre");
+
+    // 2. Verify the invite link is consumed
+    const link19Db = await db.centreInviteLink.findUnique({ where: { id: link19.id } });
+    assert.ok(link19Db?.usedAt != null, "Invite link must be consumed");
+    assert.equal(link19Db?.usedById, user19.id, "Invite link usedById must be set");
+
+    // 3. Verify the email invitations remain PENDING
+    const invite19ADb = await db.centreInvitation.findUnique({ where: { id: invite19A.id } });
+    const invite19BDb = await db.centreInvitation.findUnique({ where: { id: invite19B.id } });
+    assert.equal(invite19ADb?.status, "PENDING", "Email invitation A must remain PENDING");
+    assert.equal(invite19BDb?.status, "PENDING", "Email invitation B must remain PENDING");
+
+    // 4. Verify exactly one seat is granted
+    const seats19 = await db.centreStudentSeat.findMany({ where: { centreId: centre19.id } });
+    assert.equal(seats19.length, 1, "Exactly one seat must be granted");
+    assert.equal(seats19[0].userId, user19.id);
+    assert.equal(seats19[0].status, "ACTIVE");
+
+    console.log("  ✓ Invite link consumed; unrelated pending email invitations remain PENDING with exactly 1 seat granted.\n");
+
     console.log("================================================================================");
-    console.log("  ALL FIX 7, FIX 7.1, FIX 7.2 & FIX 7.3 ROUTE-LEVEL INTEGRATION TESTS PASSED!   ");
+    console.log("  ALL FIX 7, FIX 7.1, FIX 7.2, FIX 7.3 & 7.3.1 ROUTE INTEGRATION TESTS PASSED!  ");
     console.log("================================================================================\n");
     console.log("Summary of verified behaviors:");
     console.log("- Full production Next.js route handlers tested end-to-end with real PostgreSQL.");
@@ -1520,6 +1605,7 @@ async function run() {
     console.log("- POST /api/auth/complete-profile: Rejection at capacity (403) with zero partial updates.");
     console.log("- POST /api/auth/complete-profile: Two concurrent requests serialized under advisory lock (1 winner, 1 rejected).");
     console.log("- POST /api/auth/complete-profile: Expired/used invitations and links safely rejected without granting seats.");
+    console.log("- POST /api/auth/complete-profile: Invite link consumes only the link, leaving pending email invitations PENDING.");
     console.log("- 100% real database transactions under pg_advisory_xact_lock(hashtext(centreId)).");
     console.log("- Strict fail-closed isolation on 127.0.0.1:54332; zero remote Neon exposure.");
   } finally {

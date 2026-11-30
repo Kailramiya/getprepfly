@@ -222,11 +222,6 @@ export async function POST(req: NextRequest) {
           if (claimInvite.count !== 1) {
             throw new Error("INVITATION_INVALID_OR_CLAIMED");
           }
-        } else if (inviteLinkId && emailLower) {
-          await tx.centreInvitation.updateMany({
-            where: { email: emailLower, centreId: centreId!, status: "PENDING" },
-            data: { status: "ACCEPTED" },
-          });
         }
 
         // 8. Grant centre seat atomically

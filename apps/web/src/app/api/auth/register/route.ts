@@ -258,12 +258,6 @@ export async function POST(req: NextRequest) {
             if (claimInvite.count !== 1) {
               throw new Error("INVITATION_INVALID_OR_CLAIMED");
             }
-          } else if (inviteLinkId) {
-            // Also mark any matching pending email invitation accepted as a courtesy
-            await tx.centreInvitation.updateMany({
-              where: { email: emailLower, centreId: centreId!, status: "PENDING" },
-              data: { status: "ACCEPTED" },
-            });
           }
 
           return created;
