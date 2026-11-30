@@ -6,7 +6,29 @@ export async function getSession() {
   return getServerSession(authOptions);
 }
 
+type SessionUser = {
+  id: string;
+  name?: string | null;
+  email?: string | null;
+  role: string;
+  centreId?: string | null;
+};
+
+let testUserOverride: SessionUser | null = null;
+
+/**
+ * Narrow test seam for integration tests to inject an authenticated caller.
+ * Strictly disabled when NODE_ENV is production.
+ */
+export function __setTestUser(user: SessionUser | null) {
+  if (process.env.NODE_ENV === "production") return;
+  testUserOverride = user;
+}
+
 export async function getCurrentUser() {
+  if (process.env.NODE_ENV !== "production" && testUserOverride) {
+    return testUserOverride;
+  }
   const session = await getSession();
   if (!session?.user) return null;
   return session.user;

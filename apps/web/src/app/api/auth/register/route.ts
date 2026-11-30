@@ -123,6 +123,7 @@ export async function POST(req: NextRequest) {
     // Determine the centre this student joins, if any.
     let centreId: string | undefined;
     let inviteLinkId: string | undefined;
+    let invitationId: string | undefined;
 
     // 1. Single-use invite link (takes precedence over email invitations).
     if (inviteToken && !isCentre) {
@@ -145,6 +146,7 @@ export async function POST(req: NextRequest) {
       });
       if (invitation && invitation.expiresAt > new Date()) {
         centreId = invitation.centreId;
+        invitationId = invitation.id;
       }
     }
 
@@ -170,21 +172,37 @@ export async function POST(req: NextRequest) {
             }
           }
 
-          // 2. Fetch the latest ACTIVE CentreSubscription for this centre
+          // 2. If using an email invitation, verify it is still valid, unexpired, and pending
+          if (invitationId) {
+            const currentInvite = await tx.centreInvitation.findUnique({
+              where: { id: invitationId },
+            });
+            if (
+              !currentInvite ||
+              currentInvite.email !== emailLower ||
+              currentInvite.centreId !== centreId! ||
+              currentInvite.status !== "PENDING" ||
+              currentInvite.expiresAt <= new Date()
+            ) {
+              throw new Error("INVITATION_INVALID_OR_CLAIMED");
+            }
+          }
+
+          // 3. Fetch the latest ACTIVE CentreSubscription for this centre
           const sub = await tx.centreSubscription.findFirst({
             where: { centreId: centreId!, status: "ACTIVE" },
             orderBy: { createdAt: "desc" },
           });
 
-          // 3. Count active, unexpired seats using the transaction client
+          // 4. Count active, unexpired seats using the transaction client
           const activeSeats = await getCentreActiveSeats(centreId!, tx);
 
-          // 4. Enforce maxStudents when it is not -1
+          // 5. Enforce maxStudents when it is not -1
           if (sub && sub.maxStudents !== -1 && activeSeats >= sub.maxStudents) {
             throw new Error("CENTRE_SEAT_LIMIT_REACHED");
           }
 
-          // 5. Create student account
+          // 6. Create student account
           const created = await tx.user.create({
             data: {
               name: name.trim(),
@@ -206,7 +224,7 @@ export async function POST(req: NextRequest) {
             },
           });
 
-          // 6. For invite-link registration, atomically consume the single-use invite link
+          // 7. For invite-link registration, atomically consume the single-use invite link
           if (inviteLinkId) {
             const claim = await tx.centreInviteLink.updateMany({
               where: { id: inviteLinkId, usedAt: null, expiresAt: { gt: new Date() } },
@@ -217,14 +235,31 @@ export async function POST(req: NextRequest) {
             }
           }
 
-          // 7. Grant the centre seat using grantCentreSeat(centreId, userId, tx)
+          // 8. Grant the centre seat using grantCentreSeat(centreId, userId, tx)
           await grantCentreSeat(centreId!, created.id, tx);
 
-          // 8. Mark the relevant email invitation ACCEPTED when applicable
-          await tx.centreInvitation.updateMany({
-            where: { email: emailLower, centreId: centreId!, status: "PENDING" },
-            data: { status: "ACCEPTED" },
-          });
+          // 9. Mark the relevant email invitation ACCEPTED inside the transaction
+          if (invitationId) {
+            const claimInvite = await tx.centreInvitation.updateMany({
+              where: {
+                id: invitationId,
+                email: emailLower,
+                centreId: centreId!,
+                status: "PENDING",
+                expiresAt: { gt: new Date() },
+              },
+              data: { status: "ACCEPTED" },
+            });
+            if (claimInvite.count !== 1) {
+              throw new Error("INVITATION_INVALID_OR_CLAIMED");
+            }
+          } else if (inviteLinkId) {
+            // Also mark any matching pending email invitation accepted as a courtesy
+            await tx.centreInvitation.updateMany({
+              where: { email: emailLower, centreId: centreId!, status: "PENDING" },
+              data: { status: "ACCEPTED" },
+            });
+          }
 
           return created;
         })
@@ -289,6 +324,12 @@ export async function POST(req: NextRequest) {
     if (error instanceof Error && error.message === "INVITE_LINK_TAKEN") {
       return NextResponse.json(
         { success: false, error: "This invite link has just been used. Please ask your centre for a new one." },
+        { status: 409 }
+      );
+    }
+    if (error instanceof Error && error.message === "INVITATION_INVALID_OR_CLAIMED") {
+      return NextResponse.json(
+        { success: false, error: "This invitation is invalid, expired, or has already been claimed." },
         { status: 409 }
       );
     }
