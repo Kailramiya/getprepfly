@@ -285,7 +285,7 @@ export async function POST(req: NextRequest) {
               passwordHash,
               role: isCentre ? "CENTRE_ADMIN" : "STUDENT",
               centreId: newCentreId || null,
-              emailVerified: new Date(),
+              emailVerified: null,
               studentPlan: {
                 create: { planType: "FREE" },
               },
