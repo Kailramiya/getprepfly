@@ -1,30 +1,39 @@
 /**
- * FIX 9 — INTEGRATION SUITE
+ * FIX 9.1 — STRICTLY ISOLATED INTEGRATION SUITE
  * ATOMIC PASSWORD RESET TOKEN CONSUMPTION
  *
  * Verifies:
- * 1. Valid token resets password, sets activeSessionId: null, and consumes token.
- * 2. Expired token is rejected (HTTP 400) and cleaned up; password unchanged.
- * 3. Invalid/nonexistent token is rejected (HTTP 400).
- * 4. Reusing an already-consumed token is rejected (HTTP 400).
- * 5. Concurrent requests for same token: exactly 1 succeeds (HTTP 200), loser rejected (HTTP 400) and cannot overwrite password.
- * 6. Password update failure triggers full transaction rollback (token remains unconsumed and usable on retry).
- * 7. Non-existent user rolls back token consumption and returns HTTP 400 without leaking account existence.
- * 8. Schema validation and password policy enforcement.
+ * 1. Dedicated ephemeral PostgreSQL server on dedicated port (54338) with unique temp data directory.
+ * 2. Fail-safe rejection if port is occupied (never reuses existing server).
+ * 3. Pre-migration verification of server target, host, port, database, user, and data directory.
+ * 4. Non-destructive schema push (without --accept-data-loss).
+ * 5. Automatic cleanup on exit/failure (pg_ctl shutdown & temp dir deletion).
+ * 6. Valid token resets password, sets activeSessionId: null, and consumes token.
+ * 7. Expired token is rejected (HTTP 400) and cleaned up; password unchanged.
+ * 8. Invalid/nonexistent token is rejected (HTTP 400).
+ * 9. Reusing an already-consumed token is rejected (HTTP 400).
+ * 10. Concurrent requests racing for same token with synchronization barrier (exactly 1 winner, loser rejected).
+ * 11. Password update failure triggers full transaction rollback (token remains unconsumed and usable on retry).
+ * 12. Non-existent user rolls back token consumption and returns HTTP 400 without leaking account existence.
+ * 13. Schema validation and password policy enforcement.
  *
  * SAFETY GUARANTEES:
- * - Runs exclusively against isolated local PostgreSQL on 127.0.0.1:54332.
+ * - Runs exclusively against fresh isolated local PostgreSQL instance on 127.0.0.1:54338.
  * - Strict assertion prevents running against any remote Neon / Supabase instance.
  */
 
 import assert from "node:assert/strict";
 import net from "node:net";
-import { execSync } from "node:child_process";
+import os from "node:os";
+import path from "node:path";
+import fs from "node:fs";
+import { execSync, execFileSync } from "node:child_process";
 import { NextRequest } from "next/server";
 import { PrismaClient } from "@prisma/client";
+import { Client as PgClient } from "pg";
 import bcrypt from "bcryptjs";
 
-const LOCAL_PG_PORT = 54332;
+const LOCAL_PG_PORT = process.env.TEST_PG_PORT ? parseInt(process.env.TEST_PG_PORT, 10) : 54338;
 const EXPECTED_LOCAL_URL = `postgresql://postgres:password@127.0.0.1:${LOCAL_PG_PORT}/postgres?sslmode=disable`;
 
 process.env.DATABASE_URL = EXPECTED_LOCAL_URL;
@@ -79,46 +88,94 @@ function makeResetRequest(body: unknown, ip?: string): NextRequest {
 
 async function run() {
   console.log("================================================================================");
-  console.log("    FIX 9 — ATOMIC PASSWORD RESET TOKEN CONSUMPTION INTEGRATION SUITE           ");
+  console.log("    FIX 9.1 — STRICTLY ISOLATED PASSWORD RESET ATOMICITY INTEGRATION SUITE      ");
   console.log("================================================================================\n");
 
-  const isRunning = await checkPort(LOCAL_PG_PORT);
-  if (!isRunning) {
-    console.log(`[Setup] Starting isolated local PostgreSQL on port ${LOCAL_PG_PORT}...`);
-    const EmbeddedPostgres = require("embedded-postgres").default;
-    const ep = new EmbeddedPostgres({
-      port: LOCAL_PG_PORT,
-      persistent: false,
-      onLog: () => {},
-      onError: () => {},
-    });
-    await ep.start();
-    console.log(`[Setup] Isolated PostgreSQL started successfully.`);
-  } else {
-    console.log(`[Setup] Local PostgreSQL is active on port ${LOCAL_PG_PORT}.`);
+  const uniqueTempDir = path.join(os.tmpdir(), `pte-pw-reset-pg-${Date.now()}-${process.pid}`);
+
+  // 1. Check if dedicated port is already occupied (never reuse an existing server)
+  const isPortBusy = await checkPort(LOCAL_PG_PORT);
+  if (isPortBusy) {
+    console.error(`[Safety Error] Dedicated port ${LOCAL_PG_PORT} is already occupied by an existing process.`);
+    console.error("[Safety Error] Refusing to reuse or connect to an unowned server. Exiting safely.");
+    process.exit(1);
   }
 
-  // Push schema to isolated database
-  console.log("[Setup] Syncing Prisma schema to isolated PostgreSQL instance...");
-  execSync("npx prisma db push --schema apps/web/prisma/schema.prisma --accept-data-loss --skip-generate", {
-    env: { ...process.env, DATABASE_URL: EXPECTED_LOCAL_URL, DIRECT_URL: EXPECTED_LOCAL_URL },
-    stdio: "pipe",
+  // 2. Start and own our dedicated isolated PostgreSQL instance
+  console.log(`[Setup] Starting fresh isolated PostgreSQL on dedicated port ${LOCAL_PG_PORT}...`);
+  console.log(`[Setup] Ephemeral data directory: ${uniqueTempDir}`);
+
+  const EmbeddedPostgres = require("embedded-postgres").default;
+  const ep = new EmbeddedPostgres({
+    port: LOCAL_PG_PORT,
+    databaseDir: uniqueTempDir,
+    persistent: false,
+    user: "postgres",
+    password: "password",
+    onLog: () => {},
+    onError: (err: any) => console.error("[EmbeddedPG Error]", err),
   });
-  console.log("[Setup] Schema successfully synced to isolated PostgreSQL.\n");
 
-  const db = new PrismaClient({ datasourceUrl: EXPECTED_LOCAL_URL });
+  await ep.initialise();
+  await ep.start();
+  console.log(`[Setup] Fresh isolated PostgreSQL started successfully on port ${LOCAL_PG_PORT}.`);
 
-  // Import route handler and test seam hook
-  const { POST: resetPasswordHandler } = await import("@/app/api/auth/reset-password/route");
-  const { __setPasswordUpdateFailureHook } = await import("@/lib/auth-utils");
-
-  const cleanDatabase = async () => {
-    __setPasswordUpdateFailureHook(null);
-    await db.passwordResetToken.deleteMany({});
-    await db.user.deleteMany({});
-  };
+  let db: PrismaClient | null = null;
+  let resetPasswordHandler: any = null;
+  let setPasswordUpdateFailureHook: any = null;
 
   try {
+    // 3. Verify actual database connection target before running Prisma schema operations
+    console.log("[Setup] Verifying isolated PostgreSQL connection target...");
+    const verifyClient = new PgClient({ connectionString: EXPECTED_LOCAL_URL });
+    await verifyClient.connect();
+    const verifyRes = await verifyClient.query(`
+      SELECT
+        inet_server_addr() AS host,
+        inet_server_port() AS port,
+        current_database() AS db,
+        current_user AS user,
+        current_setting('data_directory') AS datadir;
+    `);
+    await verifyClient.end();
+
+    const target = verifyRes.rows[0];
+    console.log("[Setup] Verified connection target:", target);
+    assert.equal(String(target.host), "127.0.0.1", "Host must be 127.0.0.1");
+    assert.equal(Number(target.port), LOCAL_PG_PORT, `Port must match dedicated port ${LOCAL_PG_PORT}`);
+    assert.equal(target.db, "postgres", "Database must be postgres");
+    assert.equal(target.user, "postgres", "User must be postgres");
+
+    const normalizedDataDir = path.resolve(target.datadir).toLowerCase();
+    const normalizedTempDir = path.resolve(uniqueTempDir).toLowerCase();
+    assert.ok(
+      normalizedDataDir.includes(normalizedTempDir) || normalizedTempDir.includes(normalizedDataDir),
+      `Verified data directory (${target.datadir}) must match unique temporary directory (${uniqueTempDir})`
+    );
+    console.log("[Setup] Target verification passed. Proceeding with schema sync.\n");
+
+    // 4. Push schema to isolated database without destructive --accept-data-loss flag
+    console.log("[Setup] Syncing Prisma schema to isolated PostgreSQL instance...");
+    execSync("npx prisma db push --schema apps/web/prisma/schema.prisma --skip-generate", {
+      env: { ...process.env, DATABASE_URL: EXPECTED_LOCAL_URL, DIRECT_URL: EXPECTED_LOCAL_URL },
+      stdio: "pipe",
+    });
+    console.log("[Setup] Schema successfully synced to isolated PostgreSQL.\n");
+
+    db = new PrismaClient({ datasourceUrl: EXPECTED_LOCAL_URL });
+
+    // Import route handler and test seam hook
+    const authUtils = await import("@/lib/auth-utils");
+    setPasswordUpdateFailureHook = authUtils.__setPasswordUpdateFailureHook;
+    const resetRoute = await import("@/app/api/auth/reset-password/route");
+    resetPasswordHandler = resetRoute.POST;
+
+    const cleanDatabase = async () => {
+      setPasswordUpdateFailureHook(null);
+      await db!.passwordResetToken.deleteMany({});
+      await db!.user.deleteMany({});
+    };
+
     // --------------------------------------------------------------------------
     // TEST 1: Valid token resets password and invalidates sessions
     // --------------------------------------------------------------------------
@@ -270,9 +327,9 @@ async function run() {
     console.log("  -> Passed: Replayed token rejected; second password rejected.\n");
 
     // --------------------------------------------------------------------------
-    // TEST 5: Concurrent requests racing for the same token
+    // TEST 5: Concurrent requests racing for the same token (with synchronization barrier)
     // --------------------------------------------------------------------------
-    console.log("[Test 5] Concurrent requests racing for the same token (atomic single consumption)...");
+    console.log("[Test 5] Concurrent requests racing for the same token (with synchronization barrier)...");
     await cleanDatabase();
 
     const user5InitialHash = await bcrypt.hash("InitialPassword123!", 10);
@@ -294,10 +351,33 @@ async function run() {
       },
     });
 
-    const reqA = makeResetRequest({ token: token5, password: "PasswordA123!" });
-    const reqB = makeResetRequest({ token: token5, password: "PasswordB123!" });
+    // Synchronization barrier: ensure both concurrent requests arrive inside req.json()
+    // before either request is allowed to proceed into bcrypt and the database transaction.
+    let barrierArrived = 0;
+    let releaseBarrier: () => void = () => {};
+    const barrierGate = new Promise<void>((resolve) => {
+      releaseBarrier = resolve;
+    });
 
-    // Execute concurrently
+    const makeBarrierRequest = (body: unknown, ip: string) => {
+      const req = makeResetRequest(body, ip);
+      const originalJson = req.json.bind(req);
+      req.json = async () => {
+        barrierArrived++;
+        if (barrierArrived === 2) {
+          releaseBarrier();
+        } else {
+          await barrierGate;
+        }
+        return originalJson();
+      };
+      return req;
+    };
+
+    const reqA = makeBarrierRequest({ token: token5, password: "PasswordA123!" }, "192.168.10.101");
+    const reqB = makeBarrierRequest({ token: token5, password: "PasswordB123!" }, "192.168.10.102");
+
+    // Execute concurrently under barrier synchronization
     const [resA, resB] = await Promise.all([
       resetPasswordHandler(reqA),
       resetPasswordHandler(reqB),
@@ -334,7 +414,7 @@ async function run() {
       !(await bcrypt.compare(loserPassword, userInDb5!.passwordHash!)),
       `Expected loser password (${loserPassword}) NOT to overwrite`
     );
-    console.log("  -> Passed: Exactly one request won the race; loser was cleanly rejected.\n");
+    console.log("  -> Passed: Exactly one request won the barrier-synchronized race; loser was cleanly rejected.\n");
 
     // --------------------------------------------------------------------------
     // TEST 6: Password update failure rolls back token consumption
@@ -362,7 +442,7 @@ async function run() {
     });
 
     // Inject failure hook
-    __setPasswordUpdateFailureHook(() => {
+    setPasswordUpdateFailureHook(() => {
       throw new Error("SIMULATED_DB_DISRUPTION");
     });
 
@@ -383,7 +463,7 @@ async function run() {
     assert.equal(userInDb6a?.passwordHash, user6OriginalHash);
 
     // Clear failure hook and retry with the SAME token
-    __setPasswordUpdateFailureHook(null);
+    setPasswordUpdateFailureHook(null);
     const res6b = await resetPasswordHandler(
       makeResetRequest({ token: token6, password: "SuccessfulRetryPass1!" })
     );
@@ -471,16 +551,45 @@ async function run() {
     console.log("  -> Passed: Request body and password policy validations enforced.\n");
 
     console.log("================================================================================");
-    console.log("    ALL FIX 9 TESTS PASSED SUCCESSFULLY!                                        ");
+    console.log("    ALL FIX 9.1 TESTS PASSED SUCCESSFULLY!                                      ");
     console.log("================================================================================\n");
-    process.exit(0);
   } finally {
-    __setPasswordUpdateFailureHook(null);
-    await db.$disconnect();
+    console.log("[Cleanup] Shutting down isolated database and cleaning up ephemeral data...");
+    if (setPasswordUpdateFailureHook) {
+      setPasswordUpdateFailureHook(null);
+    }
+    if (db) {
+      await db.$disconnect().catch(() => {});
+    }
+    if (ep) {
+      try {
+        const windowsPgCtl = path.resolve("node_modules/@embedded-postgres/windows-x64/native/bin/pg_ctl.exe");
+        if (fs.existsSync(windowsPgCtl)) {
+          execFileSync(windowsPgCtl, ["stop", "-D", uniqueTempDir, "-m", "immediate"], { stdio: "pipe" });
+        } else {
+          await ep.stop();
+        }
+        console.log("[Cleanup] Isolated PostgreSQL instance stopped.");
+      } catch (err) {
+        console.warn("[Cleanup] Warning while stopping PostgreSQL server:", err);
+      }
+    }
+    if (fs.existsSync(uniqueTempDir)) {
+      try {
+        fs.rmSync(uniqueTempDir, { recursive: true, force: true, maxRetries: 3 });
+        console.log("[Cleanup] Temporary data directory deleted.");
+      } catch (err) {
+        console.warn("[Cleanup] Warning while cleaning temporary data directory:", err);
+      }
+    }
   }
 }
 
-run().catch((err) => {
-  console.error("Test failed with error:", err);
-  process.exit(1);
-});
+run()
+  .then(() => {
+    process.exit(0);
+  })
+  .catch((err) => {
+    console.error("Test failed with error:", err);
+    process.exit(1);
+  });
