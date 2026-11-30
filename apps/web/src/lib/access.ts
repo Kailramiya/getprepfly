@@ -1,6 +1,9 @@
+import { Prisma } from "@prisma/client";
 import { db } from "./db";
 import { DEFAULT_PRICES } from "./pricing-defaults";
 import { istDayStart } from "./utils";
+
+export type DbClient = typeof db | Prisma.TransactionClient;
 
 export type PTESection = "SPEAKING" | "WRITING" | "READING" | "LISTENING";
 
@@ -216,21 +219,38 @@ export async function canAccessQuestion(
   return access.modules.has(question.section as PTESection);
 }
 
+let entitlementFailureHook: ((userId: string, section: PTESection | null, paymentId: string) => void) | null = null;
+
+/**
+ * Narrow test seam for integration tests to simulate entitlement failure.
+ * Strictly disabled in production.
+ */
+export function __setEntitlementFailureHook(hook: ((userId: string, section: PTESection | null, paymentId: string) => void) | null) {
+  if (process.env.NODE_ENV === "production") return;
+  entitlementFailureHook = hook;
+}
+
 /**
  * Grant module access after successful payment.
  * Creates or extends existing ModuleAccess by 30 days.
+ * Accepts an optional transaction client to execute within a caller's transaction.
  */
 export async function grantModuleAccess(
   userId: string,
   section: PTESection | null, // null = all modules
   paymentId: string,
-  days: number = 30
+  days: number = 30,
+  client: DbClient = db
 ): Promise<void> {
+  if (process.env.NODE_ENV !== "production" && entitlementFailureHook) {
+    entitlementFailureHook(userId, section, paymentId);
+  }
+
   const expiresAt = new Date();
   expiresAt.setDate(expiresAt.getDate() + days);
 
   // Check if user already has access — extend instead of duplicate
-  const existing = await db.moduleAccess.findFirst({
+  const existing = await client.moduleAccess.findFirst({
     where: { userId, section },
   });
 
@@ -240,7 +260,7 @@ export async function grantModuleAccess(
     const newExpiry = new Date(baseDate);
     newExpiry.setDate(newExpiry.getDate() + days);
 
-    await db.moduleAccess.update({
+    await client.moduleAccess.update({
       where: { id: existing.id },
       data: {
         expiresAt: newExpiry,
@@ -249,7 +269,7 @@ export async function grantModuleAccess(
       },
     });
   } else {
-    await db.moduleAccess.create({
+    await client.moduleAccess.create({
       data: {
         userId,
         section,
@@ -298,21 +318,29 @@ export function isCentrePlanKey(planType: string | null | undefined): boolean {
 
 /**
  * Activate or extend centre premium access after successful payment.
+ * Accepts an optional transaction client to execute within a caller's transaction.
  */
 export async function activateCentrePlan(
   centreId: string,
   planKey: string,
   paymentId: string,
+  client: DbClient = db
 ): Promise<void> {
   const plan = CENTRE_PLANS[planKey];
   if (!plan) throw new Error("Invalid centre plan");
+
+  if (client === db) {
+    return db.$transaction(async (tx) => {
+      return activateCentrePlan(centreId, planKey, paymentId, tx);
+    });
+  }
 
   const now = new Date();
 
   // Check for super-admin overrides (price + maxStudents)
   const [centre, dbSetting] = await Promise.all([
-    db.centre.findUnique({ where: { id: centreId }, select: { premiumUntil: true } }),
-    db.pricingSetting.findUnique({ where: { key: planKey } }),
+    client.centre.findUnique({ where: { id: centreId }, select: { premiumUntil: true } }),
+    client.pricingSetting.findUnique({ where: { key: planKey } }),
   ]);
 
   const maxStudents = dbSetting?.maxStudents != null ? dbSetting.maxStudents : plan.maxStudents;
@@ -322,33 +350,33 @@ export async function activateCentrePlan(
   const newPremiumUntil = new Date(base);
   newPremiumUntil.setDate(newPremiumUntil.getDate() + plan.days);
 
-  await db.$transaction([
-    // Update centre premium status
-    db.centre.update({
-      where: { id: centreId },
-      data: { isPremiumCentre: true, premiumUntil: newPremiumUntil },
-    }),
-    // Supersede any prior ACTIVE rows — this was never done before, so a
-    // centre that renewed or upgraded more than once saw every past plan
-    // still tagged "ACTIVE" in its billing history, not just the current one.
-    db.centreSubscription.updateMany({
-      where: { centreId, status: "ACTIVE" },
-      data: { status: "EXPIRED" },
-    }),
-    // Create subscription record (-1 stored as-is for unlimited plans)
-    db.centreSubscription.create({
-      data: {
-        centreId,
-        planName: plan.label,
-        maxStudents,
-        monthlyPrice: amount,
-        status: "ACTIVE",
-        startDate: now,
-        endDate: newPremiumUntil,
-        payments: { connect: { id: paymentId } },
-      },
-    }),
-  ]);
+  // Update centre premium status
+  await client.centre.update({
+    where: { id: centreId },
+    data: { isPremiumCentre: true, premiumUntil: newPremiumUntil },
+  });
+
+  // Supersede any prior ACTIVE rows — this was never done before, so a
+  // centre that renewed or upgraded more than once saw every past plan
+  // still tagged "ACTIVE" in its billing history, not just the current one.
+  await client.centreSubscription.updateMany({
+    where: { centreId, status: "ACTIVE" },
+    data: { status: "EXPIRED" },
+  });
+
+  // Create subscription record (-1 stored as-is for unlimited plans)
+  await client.centreSubscription.create({
+    data: {
+      centreId,
+      planName: plan.label,
+      maxStudents,
+      monthlyPrice: amount,
+      status: "ACTIVE",
+      startDate: now,
+      endDate: newPremiumUntil,
+      payments: { connect: { id: paymentId } },
+    },
+  });
 }
 
 /**
