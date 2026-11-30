@@ -41,7 +41,7 @@ export async function POST(req: NextRequest) {
     // role must never be overwritten by this form.
     const account = await db.user.findUnique({
       where: { id: user.id },
-      select: { role: true, email: true },
+      select: { role: true, email: true, centreId: true },
     });
     if (!account) {
       return NextResponse.json({ success: false, error: "Unauthorized" }, { status: 401 });
@@ -66,6 +66,13 @@ export async function POST(req: NextRequest) {
 
     let referralSlug: string | undefined;
     if (isCentre) {
+      if (account.centreId) {
+        return NextResponse.json(
+          { success: false, error: "You are already associated with a centre." },
+          { status: 409 }
+        );
+      }
+
       if (!centreName?.trim() || !centreReferralCode?.trim()) {
         return NextResponse.json({ success: false, error: "Centre name and referral code are required" }, { status: 400 });
       }
@@ -140,6 +147,14 @@ export async function POST(req: NextRequest) {
 
     const isInvited = !!centreId;
 
+    // Prevent cross-centre reassignment if student is already attached to another centre
+    if (isInvited && account.centreId && account.centreId !== centreId) {
+      return NextResponse.json(
+        { success: false, error: "You are already associated with another centre." },
+        { status: 409 }
+      );
+    }
+
     if (isInvited) {
       // Deterministic test hook between lookup and transaction lock
       if (process.env.NODE_ENV !== "production") {
@@ -147,6 +162,15 @@ export async function POST(req: NextRequest) {
       }
 
       await withCentreSeatLock(centreId!, async (tx) => {
+        // 0. Verify current student centre association inside transaction to prevent concurrent reassignment
+        const currentStudent = await tx.user.findUnique({
+          where: { id: user.id },
+          select: { centreId: true },
+        });
+        if (currentStudent?.centreId && currentStudent.centreId !== centreId!) {
+          throw new Error("ALREADY_IN_DIFFERENT_CENTRE");
+        }
+
         // 1. If using an invite link, re-verify inside transaction
         if (inviteLinkId) {
           const currentLink = await tx.centreInviteLink.findUnique({
@@ -242,6 +266,12 @@ export async function POST(req: NextRequest) {
   } catch (error: any) {
     if (error?.message === "CENTRE_SEAT_LIMIT_REACHED") {
       return NextResponse.json({ success: false, error: "Centre reached its student limit." }, { status: 403 });
+    }
+    if (error?.message === "ALREADY_IN_DIFFERENT_CENTRE") {
+      return NextResponse.json(
+        { success: false, error: "You are already associated with another centre." },
+        { status: 409 }
+      );
     }
     if (error?.message === "INVITE_LINK_TAKEN") {
       return NextResponse.json({ success: false, error: "Invite link has just been used." }, { status: 409 });

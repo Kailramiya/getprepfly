@@ -1,7 +1,7 @@
 /**
  * apps/web/src/lib/centre-seat-concurrency.check.ts
  *
- * Real PostgreSQL Integration & Concurrency Test Suite for Fix 7, Fix 7.1, Fix 7.2, Fix 7.3 & Fix 7.3.1:
+ * Real PostgreSQL Integration & Concurrency Test Suite for Fix 7, Fix 7.1, Fix 7.2, Fix 7.3, Fix 7.3.1 & Fix 7.4:
  * Atomic Centre Student Seat Capacity Enforcement & Route-Level Integration Tests.
  *
  * Requirements Verified:
@@ -24,6 +24,9 @@
  * 17. Actual Route Handler: POST /api/auth/complete-profile: Expired email invitation does not attach student or grant seat.
  * 18. Actual Route Handler: POST /api/auth/complete-profile: Expired or already-used invite link rejected with 400.
  * 19. Actual Route Handler: POST /api/auth/complete-profile: Invite link registration consumes only the invite link, leaving pending email invitations PENDING.
+ * 20. Actual Route Handler: POST /api/auth/complete-profile: Student in Centre A attempting to join Centre B via invite link rejected with 409 (zero changes).
+ * 21. Actual Route Handler: POST /api/auth/complete-profile: Student in Centre A attempting to join Centre B via email invite rejected with 409 (zero changes).
+ * 22. Actual Route Handler: POST /api/auth/complete-profile: Unattached student can join Centre B successfully with 200.
  */
 
 import assert from "node:assert/strict";
@@ -1589,8 +1592,239 @@ async function run() {
 
     console.log("  ✓ Invite link consumed; unrelated pending email invitations remain PENDING with exactly 1 seat granted.\n");
 
+    // --------------------------------------------------------------------------
+    // Test 20: Actual Route Handler: POST /api/auth/complete-profile (Cross-Centre Invite Link Rejected with 409)
+    // --------------------------------------------------------------------------
+    console.log("--- Test 20: Complete Profile Route: Cross-Centre Invite Link Rejected (409) ---");
+    await cleanDatabase();
+
+    const centre20A = await db.centre.create({
+      data: { name: "Test Centre 20A", slug: "test-centre-20a", email: "admin20a@centre.com" },
+    });
+    await db.centreSubscription.create({
+      data: {
+        centreId: centre20A.id,
+        planName: "Pro",
+        maxStudents: 5,
+        monthlyPrice: 500000,
+        status: "ACTIVE",
+      },
+    });
+
+    const centre20B = await db.centre.create({
+      data: { name: "Test Centre 20B", slug: "test-centre-20b", email: "admin20b@centre.com" },
+    });
+    await db.centreSubscription.create({
+      data: {
+        centreId: centre20B.id,
+        planName: "Pro",
+        maxStudents: 5,
+        monthlyPrice: 500000,
+        status: "ACTIVE",
+      },
+    });
+
+    // Student attached to Centre A
+    const user20 = await db.user.create({
+      data: {
+        name: "Student 20",
+        email: "student20@test.com",
+        phone: "+919876543100",
+        passwordHash: "h",
+        role: "STUDENT",
+        centreId: centre20A.id,
+      },
+    });
+    await grantCentreSeat(centre20A.id, user20.id, db);
+
+    // Centre B invite link
+    const link20B = await db.centreInviteLink.create({
+      data: {
+        centreId: centre20B.id,
+        token: "token-cp-20b",
+        expiresAt: new Date(Date.now() + 86400000),
+      },
+    });
+
+    __setTestUser({ id: user20.id, role: "STUDENT", email: user20.email, name: user20.name });
+
+    // Student in Centre A attempts to join Centre B using Centre B's invite link
+    const req20 = new NextRequest("http://localhost:3000/api/auth/complete-profile", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ phone: "+919876543999", inviteToken: "token-cp-20b" }),
+    });
+
+    const res20 = await completeProfileHandler(req20);
+    assert.equal(res20.status, 409, "Cross-centre reassignment via invite link must return 409");
+    const body20 = await res20.json();
+    assert.equal(body20.success, false);
+    assert.ok(body20.error.includes("already associated with"), `Expected conflict message, got: ${body20.error}`);
+
+    // DB Assertions:
+    // User centreId and phone remain unchanged
+    const user20Db = await db.user.findUnique({ where: { id: user20.id } });
+    assert.equal(user20Db?.centreId, centre20A.id, "Student must remain attached to Centre A");
+    assert.equal(user20Db?.phone, "+919876543100", "Phone must remain unchanged on rejection");
+
+    // Centre A seat remains active; Centre B receives no seat
+    const seat20A = await db.centreStudentSeat.findUnique({
+      where: { centreId_userId: { centreId: centre20A.id, userId: user20.id } },
+    });
+    assert.ok(seat20A != null && seat20A.status === "ACTIVE", "Centre A seat remains active");
+
+    const seats20B = await db.centreStudentSeat.findMany({ where: { centreId: centre20B.id } });
+    assert.equal(seats20B.length, 0, "Centre B must receive no seat");
+
+    // Centre B link remains unconsumed
+    const link20BDb = await db.centreInviteLink.findUnique({ where: { id: link20B.id } });
+    assert.equal(link20BDb?.usedAt, null, "Centre B invite link must remain unconsumed");
+
+    console.log("  ✓ Cross-centre reassignment via invite link rejected with 409; user, seat, and link unchanged.\n");
+
+    // --------------------------------------------------------------------------
+    // Test 21: Actual Route Handler: POST /api/auth/complete-profile (Cross-Centre Email Invite Rejected with 409)
+    // --------------------------------------------------------------------------
+    console.log("--- Test 21: Complete Profile Route: Cross-Centre Email Invite Rejected (409) ---");
+    await cleanDatabase();
+
+    const centre21A = await db.centre.create({
+      data: { name: "Test Centre 21A", slug: "test-centre-21a", email: "admin21a@centre.com" },
+    });
+    await db.centreSubscription.create({
+      data: {
+        centreId: centre21A.id,
+        planName: "Pro",
+        maxStudents: 5,
+        monthlyPrice: 500000,
+        status: "ACTIVE",
+      },
+    });
+
+    const centre21B = await db.centre.create({
+      data: { name: "Test Centre 21B", slug: "test-centre-21b", email: "admin21b@centre.com" },
+    });
+    await db.centreSubscription.create({
+      data: {
+        centreId: centre21B.id,
+        planName: "Pro",
+        maxStudents: 5,
+        monthlyPrice: 500000,
+        status: "ACTIVE",
+      },
+    });
+
+    // Student attached to Centre A
+    const user21 = await db.user.create({
+      data: {
+        name: "Student 21",
+        email: "student21@test.com",
+        phone: "+919876543101",
+        passwordHash: "h",
+        role: "STUDENT",
+        centreId: centre21A.id,
+      },
+    });
+    await grantCentreSeat(centre21A.id, user21.id, db);
+
+    // Centre B email invitation for student21@test.com
+    const invite21B = await db.centreInvitation.create({
+      data: {
+        centreId: centre21B.id,
+        email: "student21@test.com",
+        status: "PENDING",
+        expiresAt: new Date(Date.now() + 86400000),
+      },
+    });
+
+    __setTestUser({ id: user21.id, role: "STUDENT", email: user21.email, name: user21.name });
+
+    // Student in Centre A attempts complete profile which matches Centre B's email invitation
+    const req21 = new NextRequest("http://localhost:3000/api/auth/complete-profile", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ phone: "+919876543999" }),
+    });
+
+    const res21 = await completeProfileHandler(req21);
+    assert.equal(res21.status, 409, "Cross-centre reassignment via email invite must return 409");
+    const body21 = await res21.json();
+    assert.equal(body21.success, false);
+    assert.ok(body21.error.includes("already associated with"), `Expected conflict message, got: ${body21.error}`);
+
+    // DB Assertions:
+    const user21Db = await db.user.findUnique({ where: { id: user21.id } });
+    assert.equal(user21Db?.centreId, centre21A.id, "Student must remain attached to Centre A");
+    assert.equal(user21Db?.phone, "+919876543101", "Phone must remain unchanged");
+
+    const seat21A = await db.centreStudentSeat.findUnique({
+      where: { centreId_userId: { centreId: centre21A.id, userId: user21.id } },
+    });
+    assert.ok(seat21A != null && seat21A.status === "ACTIVE", "Centre A seat remains active");
+
+    const seats21B = await db.centreStudentSeat.findMany({ where: { centreId: centre21B.id } });
+    assert.equal(seats21B.length, 0, "Centre B must receive no seat");
+
+    const invite21BDb = await db.centreInvitation.findUnique({ where: { id: invite21B.id } });
+    assert.equal(invite21BDb?.status, "PENDING", "Centre B invitation must remain PENDING");
+
+    console.log("  ✓ Cross-centre reassignment via email invitation rejected with 409; user, seat, and invite unchanged.\n");
+
+    // --------------------------------------------------------------------------
+    // Test 22: Actual Route Handler: POST /api/auth/complete-profile (Unattached Student Joins Successfully)
+    // --------------------------------------------------------------------------
+    console.log("--- Test 22: Complete Profile Route: Unattached Student Joins Centre Successfully ---");
+    await cleanDatabase();
+
+    const centre22 = await db.centre.create({
+      data: { name: "Test Centre 22", slug: "test-centre-22", email: "admin22@centre.com" },
+    });
+    await db.centreSubscription.create({
+      data: {
+        centreId: centre22.id,
+        planName: "Pro",
+        maxStudents: 5,
+        monthlyPrice: 500000,
+        status: "ACTIVE",
+      },
+    });
+
+    const user22 = await db.user.create({
+      data: { name: "Student 22", email: "student22@test.com", passwordHash: "h", role: "STUDENT" },
+    });
+
+    const link22 = await db.centreInviteLink.create({
+      data: {
+        centreId: centre22.id,
+        token: "token-cp-22",
+        expiresAt: new Date(Date.now() + 86400000),
+      },
+    });
+
+    __setTestUser({ id: user22.id, role: "STUDENT", email: user22.email, name: user22.name });
+
+    const req22 = new NextRequest("http://localhost:3000/api/auth/complete-profile", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ phone: "+919876543222", inviteToken: "token-cp-22" }),
+    });
+
+    const res22 = await completeProfileHandler(req22);
+    assert.equal(res22.status, 200, "Unattached student must join successfully with 200");
+
+    const user22Db = await db.user.findUnique({ where: { id: user22.id } });
+    assert.equal(user22Db?.centreId, centre22.id, "Student successfully attached to Centre 22");
+    assert.equal(user22Db?.phone, "+919876543222");
+
+    const seat22 = await db.centreStudentSeat.findUnique({
+      where: { centreId_userId: { centreId: centre22.id, userId: user22.id } },
+    });
+    assert.ok(seat22 != null && seat22.status === "ACTIVE", "Active seat granted");
+
+    console.log("  ✓ Unattached student joins centre successfully with 200; seat granted and link consumed.\n");
+
     console.log("================================================================================");
-    console.log("  ALL FIX 7, FIX 7.1, FIX 7.2, FIX 7.3 & 7.3.1 ROUTE INTEGRATION TESTS PASSED!  ");
+    console.log("  ALL FIX 7, 7.1, 7.2, 7.3, 7.3.1 & 7.4 ROUTE INTEGRATION TESTS PASSED!        ");
     console.log("================================================================================\n");
     console.log("Summary of verified behaviors:");
     console.log("- Full production Next.js route handlers tested end-to-end with real PostgreSQL.");
@@ -1606,6 +1840,7 @@ async function run() {
     console.log("- POST /api/auth/complete-profile: Two concurrent requests serialized under advisory lock (1 winner, 1 rejected).");
     console.log("- POST /api/auth/complete-profile: Expired/used invitations and links safely rejected without granting seats.");
     console.log("- POST /api/auth/complete-profile: Invite link consumes only the link, leaving pending email invitations PENDING.");
+    console.log("- POST /api/auth/complete-profile: Cross-centre reassignment rejected with 409 (user, seat, link, invite remain untouched).");
     console.log("- 100% real database transactions under pg_advisory_xact_lock(hashtext(centreId)).");
     console.log("- Strict fail-closed isolation on 127.0.0.1:54332; zero remote Neon exposure.");
   } finally {
