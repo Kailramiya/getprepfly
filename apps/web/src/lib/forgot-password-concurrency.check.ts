@@ -142,7 +142,7 @@ async function run() {
   let runError: any = null;
 
   try {
-    const { default: EmbeddedPostgres } = await import("embedded-postgres");
+    const EmbeddedPostgres = require("embedded-postgres").default;
     pgInstance = new EmbeddedPostgres({
       port: LOCAL_PG_PORT,
       user: "postgres",
