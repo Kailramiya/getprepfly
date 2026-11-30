@@ -2,7 +2,12 @@ import { NextRequest, NextResponse } from "next/server";
 import { requireAuth } from "@/lib/auth-utils";
 import { db } from "@/lib/db";
 import { sendEmail, centreInvitationEmailTemplate } from "@/lib/email";
-import { grantCentreSeat, getCentreActiveSeats, withCentreSeatLock } from "@/lib/centre-access";
+import {
+  grantCentreSeat,
+  getCentreActiveSeats,
+  withCentreSeatLock,
+  withStudentAndCentreSeatLock,
+} from "@/lib/centre-access";
 
 export const dynamic = "force-dynamic";
 
@@ -104,21 +109,42 @@ export async function POST(req: NextRequest) {
           continue;
         }
 
-        // Check-then-grant inside one locked transaction — see withCentreSeatLock's
-        // doc comment. Each row still runs sequentially within this loop, but
-        // another request (a concurrent invite/import/renew) for this same
-        // centre could otherwise interleave between the check and the grant.
-        const result = await withCentreSeatLock(centreId, async (tx) => {
-          if (latestSub && latestSub.maxStudents !== -1) {
+        // Check-then-grant inside one locked transaction — student-level lock
+        // followed by centre-level lock serializes concurrent cross-centre assignments.
+        const result = await withStudentAndCentreSeatLock(existingUser.id, centreId, async (tx) => {
+          // Re-read current student centreId after acquiring student lock
+          const currentStudent = await tx.user.findUnique({
+            where: { id: existingUser.id },
+            select: { centreId: true },
+          });
+
+          if (currentStudent?.centreId && currentStudent.centreId !== centreId) {
+            return { ok: false as const, reason: "Belongs to another centre" };
+          }
+
+          if (currentStudent?.centreId === centreId) {
+            const existingSeat = await tx.centreStudentSeat.findUnique({
+              where: { centreId_userId: { centreId, userId: existingUser.id } },
+            });
+            if (existingSeat?.status === "ACTIVE" && existingSeat.endDate > new Date()) {
+              return { ok: false as const, reason: "Already has an active seat" };
+            }
+          }
+
+          const sub = await tx.centreSubscription.findFirst({
+            where: { centreId, status: "ACTIVE" },
+            orderBy: { createdAt: "desc" },
+          });
+          if (sub && sub.maxStudents !== -1) {
             const activeSeats = await getCentreActiveSeats(centreId, tx);
-            if (activeSeats >= latestSub.maxStudents) return { ok: false as const };
+            if (activeSeats >= sub.maxStudents) return { ok: false as const, reason: "Seat limit reached" };
           }
           await tx.user.update({ where: { id: existingUser.id }, data: { centreId } });
           await grantCentreSeat(centreId, existingUser.id, tx);
           return { ok: true as const };
         });
         if (!result.ok) {
-          errors.push({ email, reason: "Seat limit reached" });
+          errors.push({ email, reason: result.reason || "Seat limit reached" });
           skipped++;
           continue;
         }

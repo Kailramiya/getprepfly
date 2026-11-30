@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import bcrypt from "bcryptjs";
 import { z } from "zod";
 import { db } from "@/lib/db";
-import { grantCentreSeat, getCentreActiveSeats } from "@/lib/centre-access";
+import { grantCentreSeat, getCentreActiveSeats, withCentreSeatLock, __runRegistrationPreLockHook } from "@/lib/centre-access";
 import { enforceRateLimit, clientIp } from "@/lib/rate-limit";
 import { parseBody, passwordSchema, emailSchema } from "@/lib/validation";
 import { sendVerificationEmail } from "@/lib/email-verification";
@@ -123,6 +123,7 @@ export async function POST(req: NextRequest) {
     // Determine the centre this student joins, if any.
     let centreId: string | undefined;
     let inviteLinkId: string | undefined;
+    let invitationId: string | undefined;
 
     // 1. Single-use invite link (takes precedence over email invitations).
     if (inviteToken && !isCentre) {
@@ -131,17 +132,6 @@ export async function POST(req: NextRequest) {
         return NextResponse.json(
           { success: false, error: "This invite link is invalid or has expired. Please ask your centre for a new one." },
           { status: 400 }
-        );
-      }
-      // Re-check seat availability at join time (link may have been issued earlier).
-      const sub = await db.centreSubscription.findFirst({
-        where: { centreId: link.centreId, status: "ACTIVE" },
-        orderBy: { createdAt: "desc" },
-      });
-      if (sub && sub.maxStudents !== -1 && (await getCentreActiveSeats(link.centreId)) >= sub.maxStudents) {
-        return NextResponse.json(
-          { success: false, error: "This centre has reached its student limit. Please contact your centre." },
-          { status: 403 }
         );
       }
       centreId = link.centreId;
@@ -156,7 +146,13 @@ export async function POST(req: NextRequest) {
       });
       if (invitation && invitation.expiresAt > new Date()) {
         centreId = invitation.centreId;
+        invitationId = invitation.id;
       }
+    }
+
+    // Deterministic test hook between initial lookup and transaction lock
+    if (process.env.NODE_ENV !== "production") {
+      await __runRegistrationPreLockHook({ invitationId, centreId, email: emailLower });
     }
 
     // Hash password
@@ -166,66 +162,146 @@ export async function POST(req: NextRequest) {
     // Everyone else (self-registered students and centre admins) verifies by email.
     const isInvited = !!centreId && !isCentre;
 
-    // Create in transaction: centre (if applicable) + user (+ claim invite link)
-    const user = await db.$transaction(async (tx) => {
-      let newCentreId = centreId;
+    // Create user in transaction.
+    // If joining a centre, all capacity checks, seat grants, link consumption, and
+    // invitation updates occur atomically under the centre's seat advisory lock.
+    const user = isInvited
+      ? await withCentreSeatLock(centreId!, async (tx) => {
+          // 1. If using an invite link, verify it is still valid and unconsumed
+          if (inviteLinkId) {
+            const currentLink = await tx.centreInviteLink.findUnique({
+              where: { id: inviteLinkId },
+            });
+            if (!currentLink || currentLink.usedAt || currentLink.expiresAt < new Date()) {
+              throw new Error("INVITE_LINK_TAKEN");
+            }
+          }
 
-      if (isCentre) {
-        const newCentre = await tx.centre.create({
-          data: {
-            name: centreName!.trim(),
-            slug: referralSlug!,
-            email: emailLower,
-            phone: phone || null,
-          },
+          // 2. If using an email invitation, verify it is still valid, unexpired, and pending
+          if (invitationId) {
+            const currentInvite = await tx.centreInvitation.findUnique({
+              where: { id: invitationId },
+            });
+            if (
+              !currentInvite ||
+              currentInvite.email !== emailLower ||
+              currentInvite.centreId !== centreId! ||
+              currentInvite.status !== "PENDING" ||
+              currentInvite.expiresAt <= new Date()
+            ) {
+              throw new Error("INVITATION_INVALID_OR_CLAIMED");
+            }
+          }
+
+          // 3. Fetch the latest ACTIVE CentreSubscription for this centre
+          const sub = await tx.centreSubscription.findFirst({
+            where: { centreId: centreId!, status: "ACTIVE" },
+            orderBy: { createdAt: "desc" },
+          });
+
+          // 4. Count active, unexpired seats using the transaction client
+          const activeSeats = await getCentreActiveSeats(centreId!, tx);
+
+          // 5. Enforce maxStudents when it is not -1
+          if (sub && sub.maxStudents !== -1 && activeSeats >= sub.maxStudents) {
+            throw new Error("CENTRE_SEAT_LIMIT_REACHED");
+          }
+
+          // 6. Create student account
+          const created = await tx.user.create({
+            data: {
+              name: name.trim(),
+              email: emailLower,
+              phone: phone || null,
+              passwordHash,
+              role: "STUDENT",
+              centreId: centreId!,
+              emailVerified: new Date(),
+              studentPlan: {
+                create: { planType: "FREE" },
+              },
+            },
+            select: {
+              id: true,
+              name: true,
+              email: true,
+              role: true,
+            },
+          });
+
+          // 7. For invite-link registration, atomically consume the single-use invite link
+          if (inviteLinkId) {
+            const claim = await tx.centreInviteLink.updateMany({
+              where: { id: inviteLinkId, usedAt: null, expiresAt: { gt: new Date() } },
+              data: { usedById: created.id, usedAt: new Date() },
+            });
+            if (claim.count !== 1) {
+              throw new Error("INVITE_LINK_TAKEN");
+            }
+          }
+
+          // 8. Grant the centre seat using grantCentreSeat(centreId, userId, tx)
+          await grantCentreSeat(centreId!, created.id, tx);
+
+          // 9. Mark the relevant email invitation ACCEPTED inside the transaction
+          if (invitationId) {
+            const claimInvite = await tx.centreInvitation.updateMany({
+              where: {
+                id: invitationId,
+                email: emailLower,
+                centreId: centreId!,
+                status: "PENDING",
+                expiresAt: { gt: new Date() },
+              },
+              data: { status: "ACCEPTED" },
+            });
+            if (claimInvite.count !== 1) {
+              throw new Error("INVITATION_INVALID_OR_CLAIMED");
+            }
+          }
+
+          return created;
+        })
+      : await db.$transaction(async (tx) => {
+          let newCentreId = centreId;
+
+          if (isCentre) {
+            const newCentre = await tx.centre.create({
+              data: {
+                name: centreName!.trim(),
+                slug: referralSlug!,
+                email: emailLower,
+                phone: phone || null,
+              },
+            });
+            newCentreId = newCentre.id;
+          }
+
+          const created = await tx.user.create({
+            data: {
+              name: name.trim(),
+              email: emailLower,
+              phone: phone || null,
+              passwordHash,
+              role: isCentre ? "CENTRE_ADMIN" : "STUDENT",
+              centreId: newCentreId || null,
+              emailVerified: new Date(),
+              studentPlan: {
+                create: { planType: "FREE" },
+              },
+            },
+            select: {
+              id: true,
+              name: true,
+              email: true,
+              role: true,
+            },
+          });
+
+          return created;
         });
-        newCentreId = newCentre.id;
-      }
 
-      const created = await tx.user.create({
-        data: {
-          name: name.trim(),
-          email: emailLower,
-          phone: phone || null,
-          passwordHash,
-          role: isCentre ? "CENTRE_ADMIN" : "STUDENT",
-          centreId: newCentreId || null,
-          emailVerified: new Date(),
-          studentPlan: {
-            create: { planType: "FREE" },
-          },
-        },
-        select: {
-          id: true,
-          name: true,
-          email: true,
-          role: true,
-        },
-      });
-
-      // Atomically consume the single-use link. If someone else just used it,
-      // this updates 0 rows and we abort so the seat isn't double-granted.
-      if (inviteLinkId) {
-        const claim = await tx.centreInviteLink.updateMany({
-          where: { id: inviteLinkId, usedAt: null, expiresAt: { gt: new Date() } },
-          data: { usedById: created.id, usedAt: new Date() },
-        });
-        if (claim.count !== 1) {
-          throw new Error("INVITE_LINK_TAKEN");
-        }
-      }
-
-      return created;
-    });
-
-    // Mark invitation as accepted + grant 30-day (1 month) centre seat if one was used
-    if (isInvited) {
-      await db.centreInvitation.updateMany({
-        where: { email: emailLower, centreId, status: "PENDING" },
-        data: { status: "ACCEPTED" },
-      });
-      await grantCentreSeat(centreId!, user.id);
-    } else {
+    if (!isInvited) {
       // Send the verification email (best-effort — never fail registration on it).
       sendVerificationEmail(emailLower, user.name).catch((e) =>
         console.error("[register] verification email failed:", e)
@@ -248,6 +324,18 @@ export async function POST(req: NextRequest) {
       return NextResponse.json(
         { success: false, error: "This invite link has just been used. Please ask your centre for a new one." },
         { status: 409 }
+      );
+    }
+    if (error instanceof Error && error.message === "INVITATION_INVALID_OR_CLAIMED") {
+      return NextResponse.json(
+        { success: false, error: "This invitation is invalid, expired, or has already been claimed." },
+        { status: 409 }
+      );
+    }
+    if (error instanceof Error && error.message === "CENTRE_SEAT_LIMIT_REACHED") {
+      return NextResponse.json(
+        { success: false, error: "This centre has reached its student limit. Please contact your centre." },
+        { status: 403 }
       );
     }
     console.error("Registration error:", error);
