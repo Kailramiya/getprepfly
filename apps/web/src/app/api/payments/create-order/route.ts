@@ -3,7 +3,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import { requireAuth } from "@/lib/auth-utils";
 import { db } from "@/lib/db";
-import { MODULE_PRICING, CENTRE_PLANS, activateCentrePlan, grantModuleAccess, isCentrePlanKey } from "@/lib/access";
+import { MODULE_PRICING, CENTRE_PLANS, activateCentrePlan, grantModuleAccess, isCentrePlanKey, __getPostPaymentCreateHook } from "@/lib/access";
 import { parseBody } from "@/lib/validation";
 
 const CreateOrderSchema = z.object({
@@ -63,10 +63,12 @@ export async function POST(req: NextRequest) {
   // explanation. Now the reason comes back in the response.
   if (couponCode && !isCentrePlan) {
     const coupon = await db.coupon.findUnique({ where: { code: couponCode.toUpperCase() } });
+    const now = new Date();
     if (!coupon) couponError = "Invalid coupon code";
     else if (!coupon.isActive) couponError = "This coupon is no longer active";
     else if (coupon.usedCount >= coupon.maxUses) couponError = "This coupon has reached its usage limit";
-    else if (new Date() >= coupon.validUntil) couponError = "This coupon has expired";
+    else if (coupon.validFrom > now) couponError = "This coupon is not yet active";
+    else if (coupon.validUntil <= now) couponError = "This coupon has expired";
     else {
       finalPrice = Math.round(plan.amount * (1 - coupon.discountPercent / 100));
       appliedCoupon = coupon.code; // persisted so usedCount is bumped on success
@@ -107,12 +109,17 @@ export async function POST(req: NextRequest) {
           // 2. Idempotency & Duplicate Request Protection:
           // A. Explicit idempotency key (preferred):
           // If the caller provided an idempotency key and a matching SUCCESS payment exists for this exact scoped key,
-          // return the existing payment idempotently.
+          // verify checkout parameters match and return the existing payment idempotently.
           if (scopedIdemOrderId) {
             const existingByIdem = await tx.payment.findUnique({
               where: { razorpayOrderId: scopedIdemOrderId },
             });
             if (existingByIdem && existingByIdem.status === "SUCCESS") {
+              const priorCoupon = existingByIdem.couponCode ?? null;
+              const currentCoupon = appliedCoupon ?? null;
+              if (existingByIdem.planType !== planType || priorCoupon !== currentCoupon) {
+                throw new Error("IDEMPOTENCY_KEY_PARAM_MISMATCH");
+              }
               return {
                 isDuplicate: true,
                 paymentId: existingByIdem.id,
@@ -121,10 +128,8 @@ export async function POST(req: NextRequest) {
             }
           } else {
             // B. Safe fallback for legacy clients without an explicit idempotency key:
-            // To prevent accidental double-clicks or rapid network replays from creating duplicate payments or
-            // consuming coupons twice within milliseconds, we deduplicate identical requests created within a
-            // recent 60-second window. Legitimate subsequent purchases (after the cooldown window, or renewals)
-            // are allowed to proceed and extend access normally, even if an earlier entitlement remains active.
+            // Deduplicate identical retries for the same user/centre, plan AND applied coupon code
+            // within a 60-second window. A request with a different coupon or distinct intent proceeds.
             const recentCutoff = new Date(Date.now() - 60_000);
             const recentDuplicatePayment = await tx.payment.findFirst({
               where: {
@@ -132,10 +137,10 @@ export async function POST(req: NextRequest) {
                 status: "SUCCESS",
                 method: "free",
                 planType,
-                userId: user!.id,
+                couponCode: appliedCoupon,
                 ...(isCentrePlan
                   ? { centreSubscription: { centreId: user!.centreId! } }
-                  : {}),
+                  : { userId: user!.id }),
                 createdAt: { gte: recentCutoff },
               },
               orderBy: { createdAt: "desc" },
@@ -169,13 +174,21 @@ export async function POST(req: NextRequest) {
             const couponInTx = await tx.coupon.findUnique({
               where: { code: appliedCoupon },
             });
+            const now = new Date();
             if (
               !couponInTx ||
               !couponInTx.isActive ||
-              couponInTx.validUntil <= new Date() ||
+              couponInTx.validFrom > now ||
+              couponInTx.validUntil <= now ||
               couponInTx.usedCount >= couponInTx.maxUses
             ) {
               throw new Error("COUPON_LIMIT_REACHED");
+            }
+
+            // Test seam for integration tests to verify rollback after payment creation
+            if (process.env.NODE_ENV !== "production") {
+              const hook = __getPostPaymentCreateHook();
+              if (hook) await hook(tx, appliedCoupon);
             }
 
             const updateCount = await tx.$executeRaw`
@@ -183,6 +196,7 @@ export async function POST(req: NextRequest) {
               SET "usedCount" = "usedCount" + 1
               WHERE "code" = ${appliedCoupon}
                 AND "isActive" = true
+                AND "validFrom" <= NOW()
                 AND "validUntil" > NOW()
                 AND "usedCount" < "maxUses"
             `;
@@ -225,6 +239,12 @@ export async function POST(req: NextRequest) {
         },
       });
     } catch (err: any) {
+      if (err?.message === "IDEMPOTENCY_KEY_PARAM_MISMATCH") {
+        return NextResponse.json(
+          { success: false, error: "Idempotency key was already used with different request parameters" },
+          { status: 409 }
+        );
+      }
       if (err?.message === "COUPON_LIMIT_REACHED") {
         return NextResponse.json(
           { success: false, error: "This coupon has reached its usage limit" },

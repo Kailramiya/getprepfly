@@ -1,5 +1,5 @@
 /**
- * FIX 8.1 — COMPREHENSIVE INTEGRATION SUITE
+ * FIX 8.2 — COMPREHENSIVE INTEGRATION SUITE
  * ATOMIC & IDEMPOTENT ZERO-PRICE PAYMENT FULFILLMENT & REGRESSION SUITE
  *
  * Verifies:
@@ -7,7 +7,7 @@
  * 2. Free all-modules purchase: section: null ModuleAccess & PaymentAccessGrant created atomically.
  * 3. Free centre-plan purchase: Centre premiumUntil updated, single CentreSubscription created atomically.
  * 4. Entitlement creation failure rolls back Payment row, PaymentAccessGrant, and coupon increment.
- * 5. Coupon increment failure rolls back Payment creation and leaves zero partial access.
+ * 5. Conditional coupon update failure after Payment creation forces complete atomic rollback (0 payments, 0 grants, 0 accesses).
  * 6. Repeated identical free-checkout request does not extend access twice (idempotent).
  * 7. Concurrent duplicate free-checkout requests do not grant access twice.
  * 8. Genuine coupon race: two transactions both initially observe available coupon, but only one consumes final redemption (usedCount strictly capped at maxUses).
@@ -15,6 +15,9 @@
  * 10. Idempotency keys cannot collide across users or plans (scoped deterministic keys).
  * 11. Legitimate subsequent free purchase is not incorrectly rejected merely because an earlier entitlement remains active (renewal stacks days properly).
  * 12. Centre-plan duplicate fulfillment does not create duplicate subscriptions or extend access twice.
+ * 13. Future validFrom coupon is rejected (pre-check and transaction-level revalidation).
+ * 14. Same user, same plan, DIFFERENT coupon within 60s proceeds legitimately; SAME coupon repeated is suppressed.
+ * 15. Explicit idempotency key reuse with mismatched parameters is rejected with HTTP 409 conflict.
  *
  * SAFETY GUARANTEES:
  * - Runs exclusively against isolated local PostgreSQL on 127.0.0.1:54332.
@@ -69,7 +72,7 @@ function checkPort(port: number): Promise<boolean> {
 
 async function run() {
   console.log("================================================================================");
-  console.log("    FIX 8.1 — ATOMIC & IDEMPOTENT ZERO-PRICE PAYMENT FULFILLMENT SUITE          ");
+  console.log("    FIX 8.2 — ATOMIC & IDEMPOTENT ZERO-PRICE PAYMENT FULFILLMENT SUITE          ");
   console.log("================================================================================\n");
 
   const isRunning = await checkPort(LOCAL_PG_PORT);
@@ -100,12 +103,19 @@ async function run() {
 
   // Import application routes and helpers
   const { POST: createOrderHandler } = await import("@/app/api/payments/create-order/route");
-  const { grantModuleAccess, activateCentrePlan, fulfillPayment, __setEntitlementFailureHook } = await import("@/lib/access");
+  const {
+    grantModuleAccess,
+    activateCentrePlan,
+    fulfillPayment,
+    __setEntitlementFailureHook,
+    __setPostPaymentCreateHook,
+  } = await import("@/lib/access");
   const { __setTestUser, runWithTestUser } = await import("@/lib/auth-utils");
 
   const cleanDatabase = async () => {
     __setTestUser(null);
     __setEntitlementFailureHook(null);
+    __setPostPaymentCreateHook(null);
     await db.paymentAccessGrant.deleteMany({});
     await db.moduleAccess.deleteMany({});
     await db.centreSubscription.deleteMany({});
@@ -134,6 +144,7 @@ async function run() {
         discountPercent: 100,
         maxUses: 10,
         usedCount: 0,
+        validFrom: new Date(Date.now() - 3600000),
         validUntil: new Date(Date.now() + 86400000),
       },
     });
@@ -199,6 +210,7 @@ async function run() {
         discountPercent: 100,
         maxUses: 10,
         usedCount: 0,
+        validFrom: new Date(Date.now() - 3600000),
         validUntil: new Date(Date.now() + 86400000),
       },
     });
@@ -308,6 +320,7 @@ async function run() {
         discountPercent: 100,
         maxUses: 10,
         usedCount: 0,
+        validFrom: new Date(Date.now() - 3600000),
         validUntil: new Date(Date.now() + 86400000),
       },
     });
@@ -346,43 +359,64 @@ async function run() {
     console.log("  ✓ Entitlement failure rolled back Payment row and coupon increment (0 payments, 0 accesses, 0 grants, coupon usedCount = 0).\n");
 
     // --------------------------------------------------------------------------
-    // Test 5: Coupon Increment Failure Rolls Back Payment and Entitlement Changes
+    // Test 5: Coupon Update Failure Forces Complete Rollback After Payment Creation
     // --------------------------------------------------------------------------
-    console.log("--- Test 5: Coupon Increment Failure Rolls Back Payment and Entitlement Changes ---");
+    console.log("--- Test 5: Coupon Update Failure Forces Complete Rollback After Payment Creation ---");
     await cleanDatabase();
 
     const user5 = await db.user.create({
       data: { name: "User 5", email: "user5@test.com", passwordHash: "h", role: "STUDENT" },
     });
 
-    // Coupon with maxUses = 1, already at usedCount = 1
+    // Valid coupon with maxUses = 1, usedCount = 0
     await db.coupon.create({
       data: {
-        code: "EXHAUSTED_COUPON",
+        code: "FREE_POST_PAYMENT_RACE",
         discountPercent: 100,
         maxUses: 1,
-        usedCount: 1,
+        usedCount: 0,
+        validFrom: new Date(Date.now() - 3600000),
         validUntil: new Date(Date.now() + 86400000),
       },
+    });
+
+    // Hook intercepts after Payment row has been created inside the transaction, but before coupon update
+    // Update the coupon out-of-band so the conditional SQL update (usedCount < maxUses) fails (updateCount === 0)
+    __setPostPaymentCreateHook(async (tx, couponCode) => {
+      await db.coupon.update({
+        where: { code: couponCode },
+        data: { usedCount: 1 },
+      });
     });
 
     const req5 = new NextRequest("http://localhost:3000/api/payments/create-order", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ planType: "MODULE_READING", couponCode: "EXHAUSTED_COUPON" }),
+      body: JSON.stringify({ planType: "MODULE_READING", couponCode: "FREE_POST_PAYMENT_RACE" }),
     });
 
     const res5 = await runWithTestUser(user5, () => createOrderHandler(req5));
-    const payments5 = await db.payment.findMany({ where: { amount: 0 } });
-    assert.equal(payments5.length, 0, "No free payment created with exhausted coupon");
+    __setPostPaymentCreateHook(null);
+
+    assert.equal(res5.status, 409, "Coupon race failure must return HTTP 409");
+    const body5 = await res5.json();
+    assert.equal(body5.success, false);
+    assert.equal(body5.error, "This coupon has reached its usage limit");
+
+    // CRITICAL ASSERTION: The Payment created in Step 3 must have been completely ROLLED BACK!
+    const payments5 = await db.payment.findMany({ where: { userId: user5.id } });
+    assert.equal(payments5.length, 0, "Payment row created in transaction must be rolled back on coupon update failure!");
+
+    const grants5 = await db.paymentAccessGrant.findMany({ where: { userId: user5.id } });
+    assert.equal(grants5.length, 0, "No PaymentAccessGrant must exist!");
 
     const accesses5 = await db.moduleAccess.findMany({ where: { userId: user5.id } });
-    assert.equal(accesses5.length, 0, "No access granted with exhausted coupon");
+    assert.equal(accesses5.length, 0, "No ModuleAccess must exist!");
 
-    const coupon5 = await db.coupon.findUnique({ where: { code: "EXHAUSTED_COUPON" } });
-    assert.equal(coupon5?.usedCount, 1, "Coupon usedCount must remain 1");
+    const coupon5 = await db.coupon.findUnique({ where: { code: "FREE_POST_PAYMENT_RACE" } });
+    assert.equal(coupon5?.usedCount, 1, "Coupon usedCount must remain 1 (not double incremented)!");
 
-    console.log("  ✓ Coupon exhaustion prevents free fulfillment and leaves zero mutations.\n");
+    console.log("  ✓ Conditional coupon failure after Payment creation triggers complete atomic rollback (0 payments, 0 grants, 0 accesses).\n");
 
     // --------------------------------------------------------------------------
     // Test 6: Repeated Identical Free-Checkout Request Does Not Extend Access Twice
@@ -400,6 +434,7 @@ async function run() {
         discountPercent: 100,
         maxUses: 10,
         usedCount: 0,
+        validFrom: new Date(Date.now() - 3600000),
         validUntil: new Date(Date.now() + 86400000),
       },
     });
@@ -466,6 +501,7 @@ async function run() {
         discountPercent: 100,
         maxUses: 10,
         usedCount: 0,
+        validFrom: new Date(Date.now() - 3600000),
         validUntil: new Date(Date.now() + 86400000),
       },
     });
@@ -519,6 +555,7 @@ async function run() {
         discountPercent: 100,
         maxUses: 1,
         usedCount: 0,
+        validFrom: new Date(Date.now() - 3600000),
         validUntil: new Date(Date.now() + 86400000),
       },
     });
@@ -662,6 +699,7 @@ async function run() {
         discountPercent: 100,
         maxUses: 20,
         usedCount: 0,
+        validFrom: new Date(Date.now() - 3600000),
         validUntil: new Date(Date.now() + 86400000),
       },
     });
@@ -727,7 +765,7 @@ async function run() {
     console.log("  ✓ Idempotency keys scoped deterministically: zero collisions across different users or different plans.\n");
 
     // --------------------------------------------------------------------------
-    // Test 11: Legitimate Subsequent Free Purchase Is Not Rejected Due to Active Entitlement
+    // Test 11: Legitimate Subsequent Free Purchase (Renewal) Stacks Days Correctly
     // --------------------------------------------------------------------------
     console.log("--- Test 11: Legitimate Subsequent Free Purchase (Renewal) Stacks Days Correctly ---");
     await cleanDatabase();
@@ -742,6 +780,7 @@ async function run() {
         discountPercent: 100,
         maxUses: 10,
         usedCount: 0,
+        validFrom: new Date(Date.now() - 3600000),
         validUntil: new Date(Date.now() + 86400000),
       },
     });
@@ -857,15 +896,231 @@ async function run() {
 
     console.log("  ✓ Centre-plan duplicate fulfillment is strictly idempotent: 1 subscription, 1 payment, premiumUntil unextended.\n");
 
+    // --------------------------------------------------------------------------
+    // Test 13: Future validFrom Coupon Is Rejected
+    // --------------------------------------------------------------------------
+    console.log("--- Test 13: Future validFrom Coupon Is Rejected ---");
+    await cleanDatabase();
+
+    const user13 = await db.user.create({
+      data: { name: "User 13", email: "user13@test.com", passwordHash: "h", role: "STUDENT" },
+    });
+
+    // Coupon that only becomes active tomorrow
+    await db.coupon.create({
+      data: {
+        code: "FUTURE_COUPON_100",
+        discountPercent: 100,
+        maxUses: 10,
+        usedCount: 0,
+        validFrom: new Date(Date.now() + 86400000), // starts in +1 day
+        validUntil: new Date(Date.now() + 7 * 86400000),
+      },
+    });
+
+    process.env.RAZORPAY_KEY_ID = "rzp_test_123456";
+    process.env.RAZORPAY_KEY_SECRET = "secret_test_123456";
+
+    const originalFetch13 = globalThis.fetch;
+    globalThis.fetch = async (url: any, init: any) => {
+      if (typeof url === "string" && url.includes("api.razorpay.com/v1/orders")) {
+        return {
+          ok: true,
+          json: async () => ({ id: "order_rzp_mock_future", amount: 24900, currency: "INR" }),
+        } as any;
+      }
+      return originalFetch13(url, init);
+    };
+
+    try {
+      const req13 = new NextRequest("http://localhost:3000/api/payments/create-order", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ planType: "MODULE_SPEAKING", couponCode: "FUTURE_COUPON_100" }),
+      });
+
+      const res13 = await runWithTestUser(user13, () => createOrderHandler(req13));
+      assert.equal(res13.status, 200);
+      const body13 = await res13.json();
+
+      // The coupon must not be applied; couponError must explain reason
+      assert.equal(body13.data?.couponApplied, false);
+      assert.equal(body13.data?.couponError, "This coupon is not yet active");
+      assert.equal(body13.data?.isFreeBypass, undefined);
+      assert.equal(body13.data?.amount, 24900, "Full price must be charged when coupon is in the future");
+
+      // Verify 0 free payments and 0 accesses
+      const freePayments13 = await db.payment.findMany({ where: { amount: 0 } });
+      assert.equal(freePayments13.length, 0);
+
+      const accesses13 = await db.moduleAccess.findMany({ where: { userId: user13.id } });
+      assert.equal(accesses13.length, 0);
+
+      console.log("  ✓ Future validFrom coupon correctly rejected with explanatory error and zero free grants.\n");
+    } finally {
+      globalThis.fetch = originalFetch13;
+    }
+
+    // --------------------------------------------------------------------------
+    // Test 14: Legacy Duplicate Fallback Distinguishes Coupons
+    // --------------------------------------------------------------------------
+    console.log("--- Test 14: Legacy Duplicate Fallback Distinguishes Different Coupons ---");
+    await cleanDatabase();
+
+    const user14 = await db.user.create({
+      data: { name: "User 14", email: "user14@test.com", passwordHash: "h", role: "STUDENT" },
+    });
+
+    await db.coupon.create({
+      data: {
+        code: "COUPON_LEGACY_ALPHA",
+        discountPercent: 100,
+        maxUses: 10,
+        usedCount: 0,
+        validFrom: new Date(Date.now() - 3600000),
+        validUntil: new Date(Date.now() + 86400000),
+      },
+    });
+
+    await db.coupon.create({
+      data: {
+        code: "COUPON_LEGACY_BETA",
+        discountPercent: 100,
+        maxUses: 10,
+        usedCount: 0,
+        validFrom: new Date(Date.now() - 3600000),
+        validUntil: new Date(Date.now() + 86400000),
+      },
+    });
+
+    // 14A. First legacy checkout with COUPON_LEGACY_ALPHA (no idempotency key)
+    const req14A = new NextRequest("http://localhost:3000/api/payments/create-order", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ planType: "MODULE_SPEAKING", couponCode: "COUPON_LEGACY_ALPHA" }),
+    });
+    const res14A = await runWithTestUser(user14, () => createOrderHandler(req14A));
+    assert.equal(res14A.status, 200);
+    const body14A = await res14A.json();
+
+    // 14B. Second legacy checkout within 60s with a DIFFERENT coupon (COUPON_LEGACY_BETA)
+    // Must NOT be suppressed as duplicate because coupon is different!
+    const req14B = new NextRequest("http://localhost:3000/api/payments/create-order", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ planType: "MODULE_SPEAKING", couponCode: "COUPON_LEGACY_BETA" }),
+    });
+    const res14B = await runWithTestUser(user14, () => createOrderHandler(req14B));
+    assert.equal(res14B.status, 200);
+    const body14B = await res14B.json();
+    assert.notEqual(
+      body14A.data.orderId,
+      body14B.data.orderId,
+      "Checkout with different coupon within 60s must create its own distinct order!"
+    );
+
+    // 14C. Repeat legacy checkout with SAME coupon (COUPON_LEGACY_BETA) within 60s
+    // MUST be deduplicated and suppressed!
+    const req14C = new NextRequest("http://localhost:3000/api/payments/create-order", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ planType: "MODULE_SPEAKING", couponCode: "COUPON_LEGACY_BETA" }),
+    });
+    const res14C = await runWithTestUser(user14, () => createOrderHandler(req14C));
+    assert.equal(res14C.status, 200);
+    const body14C = await res14C.json();
+    assert.equal(
+      body14B.data.orderId,
+      body14C.data.orderId,
+      "Repeat checkout with same coupon within 60s must return existing order idempotently!"
+    );
+
+    // Exactly 2 payments (1 for ALPHA, 1 for BETA)
+    const payments14 = await db.payment.findMany({ where: { userId: user14.id } });
+    assert.equal(payments14.length, 2);
+
+    console.log("  ✓ Legacy duplicate fallback correctly distinguishes different coupons and suppresses identical retries.\n");
+
+    // --------------------------------------------------------------------------
+    // Test 15: Explicit Idempotency Key Reuse With Mismatched Parameters Rejected
+    // --------------------------------------------------------------------------
+    console.log("--- Test 15: Explicit Idempotency Key Parameter Mismatch Rejected with HTTP 409 ---");
+    await cleanDatabase();
+
+    const user15 = await db.user.create({
+      data: { name: "User 15", email: "user15@test.com", passwordHash: "h", role: "STUDENT" },
+    });
+
+    await db.coupon.create({
+      data: {
+        code: "COUPON_PARAM_A",
+        discountPercent: 100,
+        maxUses: 10,
+        usedCount: 0,
+        validFrom: new Date(Date.now() - 3600000),
+        validUntil: new Date(Date.now() + 86400000),
+      },
+    });
+
+    await db.coupon.create({
+      data: {
+        code: "COUPON_PARAM_B",
+        discountPercent: 100,
+        maxUses: 10,
+        usedCount: 0,
+        validFrom: new Date(Date.now() - 3600000),
+        validUntil: new Date(Date.now() + 86400000),
+      },
+    });
+
+    const idemKey15 = "EXPLICIT_IDEM_REUSE_KEY_999";
+
+    // 15A. First request with key and COUPON_PARAM_A
+    const req15A = new NextRequest("http://localhost:3000/api/payments/create-order", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "Idempotency-Key": idemKey15 },
+      body: JSON.stringify({ planType: "MODULE_SPEAKING", couponCode: "COUPON_PARAM_A" }),
+    });
+    const res15A = await runWithTestUser(user15, () => createOrderHandler(req15A));
+    assert.equal(res15A.status, 200);
+
+    // 15B. Second request reusing the SAME idempotency key but with DIFFERENT coupon (COUPON_PARAM_B)
+    // Must be rejected with HTTP 409 conflict!
+    const req15B = new NextRequest("http://localhost:3000/api/payments/create-order", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "Idempotency-Key": idemKey15 },
+      body: JSON.stringify({ planType: "MODULE_SPEAKING", couponCode: "COUPON_PARAM_B" }),
+    });
+    const res15B = await runWithTestUser(user15, () => createOrderHandler(req15B));
+    assert.equal(res15B.status, 409, "Idempotency key reuse with mismatched parameters must return HTTP 409!");
+    const body15B = await res15B.json();
+    assert.equal(body15B.success, false);
+    assert.equal(body15B.error, "Idempotency key was already used with different request parameters");
+
+    // 15C. Third request reusing the SAME idempotency key with SAME parameters (COUPON_PARAM_A)
+    // Must succeed idempotently returning the first order!
+    const req15C = new NextRequest("http://localhost:3000/api/payments/create-order", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "Idempotency-Key": idemKey15 },
+      body: JSON.stringify({ planType: "MODULE_SPEAKING", couponCode: "COUPON_PARAM_A" }),
+    });
+    const res15C = await runWithTestUser(user15, () => createOrderHandler(req15C));
+    assert.equal(res15C.status, 200);
+    const body15C = await res15C.json();
+    const body15A = await res15A.clone().json();
+    assert.equal(body15A.data.orderId, body15C.data.orderId);
+
+    console.log("  ✓ Idempotency key reuse with mismatched parameters rejected with HTTP 409; matching parameters return idempotent result.\n");
+
     console.log("================================================================================");
-    console.log("  ALL FIX 8.1 ZERO-PRICE ATOMICITY & IDEMPOTENCY TESTS PASSED!                 ");
+    console.log("  ALL FIX 8.2 ZERO-PRICE ATOMICITY & IDEMPOTENCY TESTS PASSED!                 ");
     console.log("================================================================================\n");
     console.log("Summary of verified behaviors:");
     console.log("- Free individual module purchase: Payment SUCCESS, userId attributed, PaymentAccessGrant created.");
     console.log("- Free all-modules purchase: section: null ModuleAccess & PaymentAccessGrant created atomically.");
     console.log("- Free centre-plan purchase: Centre premiumUntil updated, subscription created atomically.");
     console.log("- Entitlement creation failure rolls back Payment row, PaymentAccessGrant, and coupon increment.");
-    console.log("- Coupon increment failure rolls back Payment creation and leaves 0 access.");
+    console.log("- Conditional coupon failure after Payment creation forces complete rollback (0 payments, 0 grants).");
     console.log("- Repeated identical free checkout returns existing order without extending access twice.");
     console.log("- Concurrent duplicate free checkouts serialized: exactly 1 payment and 1 coupon bump.");
     console.log("- Genuine coupon race: 2 concurrent requests for last seat -> strictly 1 winner, 1 rejected with 409.");
@@ -873,6 +1128,9 @@ async function run() {
     console.log("- Idempotency keys scoped deterministically to user + plan: zero collision across users.");
     console.log("- Legitimate subsequent free purchase stacks +30 days without rejection.");
     console.log("- Centre-plan duplicate fulfillment does not create duplicate subscriptions or extend access twice.");
+    console.log("- Future validFrom coupon correctly rejected with zero free grants.");
+    console.log("- Legacy duplicate fallback distinguishes different coupons within 60s.");
+    console.log("- Explicit idempotency key reuse with mismatched parameters rejected with HTTP 409.");
     console.log("- 100% real database transactions under pg_advisory_xact_lock.");
     console.log("- Strict fail-closed isolation on 127.0.0.1:54332; zero remote Neon exposure.");
   } finally {

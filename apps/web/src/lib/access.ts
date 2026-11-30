@@ -429,6 +429,7 @@ export async function reserveFreeAiScoringSlot(
 }
 
 let entitlementFailureHook: ((userId: string, section: PTESection | null, paymentId: string) => void) | null = null;
+let postPaymentCreateHook: ((tx: any, couponCode: string) => Promise<void> | void) | null = null;
 
 /**
  * Narrow test seam for integration tests to simulate entitlement failure.
@@ -437,6 +438,20 @@ let entitlementFailureHook: ((userId: string, section: PTESection | null, paymen
 export function __setEntitlementFailureHook(hook: ((userId: string, section: PTESection | null, paymentId: string) => void) | null) {
   if (process.env.NODE_ENV === "production") return;
   entitlementFailureHook = hook;
+}
+
+/**
+ * Narrow test seam for integration tests to verify atomic rollback after payment creation.
+ * Strictly disabled in production.
+ */
+export function __setPostPaymentCreateHook(hook: ((tx: any, couponCode: string) => Promise<void> | void) | null) {
+  if (process.env.NODE_ENV === "production") return;
+  postPaymentCreateHook = hook;
+}
+
+export function __getPostPaymentCreateHook() {
+  if (process.env.NODE_ENV === "production") return null;
+  return postPaymentCreateHook;
 }
 
 /**
