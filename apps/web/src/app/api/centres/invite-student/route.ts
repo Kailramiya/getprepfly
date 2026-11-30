@@ -2,7 +2,12 @@ import { NextRequest, NextResponse } from "next/server";
 import { requireAuth } from "@/lib/auth-utils";
 import { db } from "@/lib/db";
 import { sendEmail, centreInvitationEmailTemplate } from "@/lib/email";
-import { grantCentreSeat, getCentreActiveSeats, withCentreSeatLock } from "@/lib/centre-access";
+import {
+  grantCentreSeat,
+  getCentreActiveSeats,
+  withCentreSeatLock,
+  withStudentAndCentreSeatLock,
+} from "@/lib/centre-access";
 
 // POST /api/centres/invite-student
 // Centre admin invites a student by email.
@@ -67,11 +72,28 @@ export async function POST(req: NextRequest) {
     }
 
     // Link to centre + grant 30-day (1 month) seat. Re-check the limit inside
-    // the same advisory-locked transaction as the grant itself — the earlier
-    // check above is just an early-exit for the invite-only path below; doing
-    // check-then-grant as two separate statements let two concurrent requests
-    // both pass the check and both succeed, exceeding maxStudents.
-    const result = await withCentreSeatLock(centreId, async (tx) => {
+    // the same advisory-locked transaction as the grant itself — student-level lock
+    // followed by centre-level lock serializes concurrent cross-centre assignments.
+    const result = await withStudentAndCentreSeatLock(existingUser.id, centreId, async (tx) => {
+      // Re-read current student centreId inside transaction after acquiring student lock
+      const currentStudent = await tx.user.findUnique({
+        where: { id: existingUser.id },
+        select: { centreId: true },
+      });
+
+      if (currentStudent?.centreId && currentStudent.centreId !== centreId) {
+        return { ok: false as const, error: "ALREADY_IN_DIFFERENT_CENTRE" };
+      }
+
+      if (currentStudent?.centreId === centreId) {
+        const existingSeat = await tx.centreStudentSeat.findUnique({
+          where: { centreId_userId: { centreId, userId: existingUser.id } },
+        });
+        if (existingSeat?.status === "ACTIVE" && existingSeat.endDate > new Date()) {
+          return { ok: false as const, error: "ALREADY_ACTIVE_SEAT" };
+        }
+      }
+
       const sub = await tx.centreSubscription.findFirst({
         where: { centreId, status: "ACTIVE" },
         orderBy: { createdAt: "desc" },
@@ -79,7 +101,7 @@ export async function POST(req: NextRequest) {
       if (sub && sub.maxStudents !== -1) {
         const activeSeats = await getCentreActiveSeats(centreId, tx);
         if (activeSeats >= sub.maxStudents) {
-          return { ok: false as const, maxStudents: sub.maxStudents, planName: sub.planName };
+          return { ok: false as const, error: "SEAT_LIMIT_REACHED", maxStudents: sub.maxStudents, planName: sub.planName };
         }
       }
       await tx.user.update({ where: { id: existingUser.id }, data: { centreId } });
@@ -87,6 +109,12 @@ export async function POST(req: NextRequest) {
       return { ok: true as const };
     });
     if (!result.ok) {
+      if (result.error === "ALREADY_IN_DIFFERENT_CENTRE") {
+        return NextResponse.json({ success: false, error: "This student is already associated with another centre" }, { status: 409 });
+      }
+      if (result.error === "ALREADY_ACTIVE_SEAT") {
+        return NextResponse.json({ success: false, error: "This student already has an active seat in your centre" }, { status: 409 });
+      }
       const planName = (result as any).planName || latestSub?.planName || "plan";
       const maxStudents = (result as any).maxStudents ?? latestSub?.maxStudents;
       return NextResponse.json({
