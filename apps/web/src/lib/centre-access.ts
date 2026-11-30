@@ -57,6 +57,37 @@ export async function withCentreSeatLock<T>(
   );
 }
 
+/**
+ * Runs `fn` inside a transaction holding both a student-level advisory lock
+ * and a centre-level advisory lock, in a strict, consistent acquisition order:
+ * 1. Student lock: pg_advisory_xact_lock(hashtext('student:' || userId))
+ * 2. Centre lock: pg_advisory_xact_lock(hashtext(centreId))
+ *
+ * This serializes centre assignment by student ID across all centres, preventing
+ * simultaneous cross-centre assignment races (e.g. two concurrent requests
+ * joining different centres for the same student).
+ *
+ * Strict acquisition order (Student -> Centre) guarantees deadlock freedom.
+ */
+export async function withStudentAndCentreSeatLock<T>(
+  userId: string,
+  centreId: string,
+  fn: (tx: Prisma.TransactionClient) => Promise<T>,
+  existingTx?: Prisma.TransactionClient
+): Promise<T> {
+  if (existingTx) {
+    await existingTx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${'student:' + userId}))`;
+    return withCentreSeatLock(centreId, fn, existingTx);
+  }
+  return db.$transaction(
+    async (tx) => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${'student:' + userId}))`;
+      return withCentreSeatLock(centreId, fn, tx);
+    },
+    { maxWait: 10000, timeout: 15000 }
+  );
+}
+
 export type RegistrationPreLockHook = (details: {
   invitationId?: string;
   centreId?: string;

@@ -5,6 +5,7 @@ import {
   grantCentreSeat,
   getCentreActiveSeats,
   withCentreSeatLock,
+  withStudentAndCentreSeatLock,
   __runRegistrationPreLockHook,
 } from "@/lib/centre-access";
 import { getCurrentUser } from "@/lib/auth-utils";
@@ -97,6 +98,15 @@ export async function POST(req: NextRequest) {
       }
 
       await db.$transaction(async (tx) => {
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${'student:' + user.id}))`;
+        const currentStudent = await tx.user.findUnique({
+          where: { id: user.id },
+          select: { centreId: true },
+        });
+        if (currentStudent?.centreId) {
+          throw new Error("ALREADY_IN_CENTRE");
+        }
+
         const newCentre = await tx.centre.create({
           data: {
             name: centreName!.trim(),
@@ -161,7 +171,7 @@ export async function POST(req: NextRequest) {
         await __runRegistrationPreLockHook({ invitationId, centreId, email: emailLower });
       }
 
-      await withCentreSeatLock(centreId!, async (tx) => {
+      await withStudentAndCentreSeatLock(user.id, centreId!, async (tx) => {
         // 0. Verify current student centre association inside transaction to prevent concurrent reassignment
         const currentStudent = await tx.user.findUnique({
           where: { id: user.id },
@@ -270,6 +280,12 @@ export async function POST(req: NextRequest) {
     if (error?.message === "ALREADY_IN_DIFFERENT_CENTRE") {
       return NextResponse.json(
         { success: false, error: "You are already associated with another centre." },
+        { status: 409 }
+      );
+    }
+    if (error?.message === "ALREADY_IN_CENTRE") {
+      return NextResponse.json(
+        { success: false, error: "You are already associated with a centre." },
         { status: 409 }
       );
     }

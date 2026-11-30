@@ -27,6 +27,8 @@
  * 20. Actual Route Handler: POST /api/auth/complete-profile: Student in Centre A attempting to join Centre B via invite link rejected with 409 (zero changes).
  * 21. Actual Route Handler: POST /api/auth/complete-profile: Student in Centre A attempting to join Centre B via email invite rejected with 409 (zero changes).
  * 22. Actual Route Handler: POST /api/auth/complete-profile: Unattached student can join Centre B successfully with 200.
+ * 23. Actual Route Handler: POST /api/auth/complete-profile: Concurrent simultaneous cross-centre race (same unattached student -> Centre A vs Centre B): exactly 1 succeeds (200), 1 rejected (409), exactly 1 centreId and 1 seat.
+ * 24. Actual Route Handler: POST /api/auth/complete-profile: Previously attached student cannot be moved to another centre (409 with zero changes).
  */
 
 import assert from "node:assert/strict";
@@ -118,7 +120,7 @@ async function run() {
   const { POST: renewStudentSeatHandler } = await import("@/app/api/centres/students/[userId]/renew/route");
   const { POST: inviteStudentHandler } = await import("@/app/api/centres/invite-student/route");
   const { POST: importStudentsHandler } = await import("@/app/api/centres/students/import/route");
-  const { grantCentreSeat, getCentreActiveSeats, withCentreSeatLock, __setRegistrationPreLockHook } = await import("@/lib/centre-access");
+  const { grantCentreSeat, getCentreActiveSeats, withCentreSeatLock, withStudentAndCentreSeatLock, __setRegistrationPreLockHook } = await import("@/lib/centre-access");
   const { __setTestUser, runWithTestUser } = await import("@/lib/auth-utils");
 
   const cleanDatabase = async () => {
@@ -1823,6 +1825,209 @@ async function run() {
 
     console.log("  ✓ Unattached student joins centre successfully with 200; seat granted and link consumed.\n");
 
+    // --------------------------------------------------------------------------
+    // Test 23: Complete Profile Route: Concurrent Simultaneous Cross-Centre Race (Same Student -> Centre A vs Centre B)
+    // --------------------------------------------------------------------------
+    console.log("--- Test 23: Complete Profile Route: Simultaneous Cross-Centre Race (Same Student -> Two Different Centres) ---");
+    await cleanDatabase();
+
+    const centre23A = await db.centre.create({
+      data: { name: "Test Centre 23A", slug: "test-centre-23a", email: "admin23a@centre.com" },
+    });
+    await db.centreSubscription.create({
+      data: {
+        centreId: centre23A.id,
+        planName: "Pro",
+        maxStudents: 5,
+        monthlyPrice: 500000,
+        status: "ACTIVE",
+      },
+    });
+
+    const centre23B = await db.centre.create({
+      data: { name: "Test Centre 23B", slug: "test-centre-23b", email: "admin23b@centre.com" },
+    });
+    await db.centreSubscription.create({
+      data: {
+        centreId: centre23B.id,
+        planName: "Pro",
+        maxStudents: 5,
+        monthlyPrice: 500000,
+        status: "ACTIVE",
+      },
+    });
+
+    // Unattached student
+    const user23 = await db.user.create({
+      data: {
+        name: "Student 23",
+        email: "student23@test.com",
+        passwordHash: "h",
+        role: "STUDENT",
+        centreId: null,
+      },
+    });
+
+    // Centre A invite link & Centre B invite link
+    const link23A = await db.centreInviteLink.create({
+      data: {
+        centreId: centre23A.id,
+        token: "token-cp-23a",
+        expiresAt: new Date(Date.now() + 86400000),
+      },
+    });
+
+    const link23B = await db.centreInviteLink.create({
+      data: {
+        centreId: centre23B.id,
+        token: "token-cp-23b",
+        expiresAt: new Date(Date.now() + 86400000),
+      },
+    });
+
+    const req23A = new NextRequest("http://localhost:3000/api/auth/complete-profile", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ phone: "+919876543231", inviteToken: "token-cp-23a" }),
+    });
+
+    const req23B = new NextRequest("http://localhost:3000/api/auth/complete-profile", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ phone: "+919876543232", inviteToken: "token-cp-23b" }),
+    });
+
+    // Fire concurrently for the SAME unattached student
+    const [res23A, res23B] = await Promise.all([
+      runWithTestUser({ id: user23.id, role: "STUDENT", email: user23.email, name: user23.name }, () =>
+        completeProfileHandler(req23A)
+      ),
+      runWithTestUser({ id: user23.id, role: "STUDENT", email: user23.email, name: user23.name }, () =>
+        completeProfileHandler(req23B)
+      ),
+    ]);
+
+    const statuses23 = [res23A.status, res23B.status].sort();
+    assert.deepEqual(
+      statuses23,
+      [200, 409],
+      `Expected exactly 1 success (200) and 1 conflict (409), got [${res23A.status}, ${res23B.status}]`
+    );
+
+    // Verify 409 body
+    const loserRes23 = res23A.status === 409 ? res23A : res23B;
+    const loserBody23 = await loserRes23.json();
+    assert.equal(loserBody23.success, false);
+    assert.ok(
+      loserBody23.error.includes("already associated with"),
+      `Expected conflict error message, got: ${loserBody23.error}`
+    );
+
+    // DB assertions
+    const user23Db = await db.user.findUnique({ where: { id: user23.id } });
+    assert.ok(user23Db?.centreId != null, "User must have a centreId assigned");
+    assert.ok(
+      user23Db?.centreId === centre23A.id || user23Db?.centreId === centre23B.id,
+      "User centreId must match either Centre A or Centre B"
+    );
+
+    // Exactly one active seat exists across ALL centres
+    const seats23 = await db.centreStudentSeat.findMany({ where: { userId: user23.id } });
+    assert.equal(seats23.length, 1, "Exactly 1 seat must exist across all centres");
+    assert.equal(seats23[0].centreId, user23Db?.centreId, "Seat must be in the winning centre");
+    assert.equal(seats23[0].status, "ACTIVE");
+
+    // Link assertions
+    const link23ADb = await db.centreInviteLink.findUnique({ where: { id: link23A.id } });
+    const link23BDb = await db.centreInviteLink.findUnique({ where: { id: link23B.id } });
+
+    if (res23A.status === 200) {
+      assert.equal(user23Db?.centreId, centre23A.id, "Centre A won the race");
+      assert.equal(user23Db?.phone, "+919876543231", "Phone from winning request A persisted");
+      assert.equal(link23ADb?.usedById, user23.id, "Centre A link was consumed");
+      assert.ok(link23ADb?.usedAt != null);
+      assert.equal(link23BDb?.usedById, null, "Centre B link was NOT consumed");
+      assert.equal(link23BDb?.usedAt, null, "Centre B link usedAt remained null");
+    } else {
+      assert.equal(user23Db?.centreId, centre23B.id, "Centre B won the race");
+      assert.equal(user23Db?.phone, "+919876543232", "Phone from winning request B persisted");
+      assert.equal(link23BDb?.usedById, user23.id, "Centre B link was consumed");
+      assert.ok(link23BDb?.usedAt != null);
+      assert.equal(link23ADb?.usedById, null, "Centre A link was NOT consumed");
+      assert.equal(link23ADb?.usedAt, null, "Centre A link usedAt remained null");
+    }
+
+    console.log("  ✓ Simultaneous cross-centre race serialized: exactly 1 winner (200), 1 conflict (409), exactly 1 centreId and 1 seat.\n");
+
+    // --------------------------------------------------------------------------
+    // Test 24: Complete Profile Route: Previously Attached Student Reassignment Prevented
+    // --------------------------------------------------------------------------
+    console.log("--- Test 24: Complete Profile Route: Previously Attached Student Reassignment Blocked ---");
+    await cleanDatabase();
+
+    const centre24A = await db.centre.create({
+      data: { name: "Test Centre 24A", slug: "test-centre-24a", email: "admin24a@centre.com" },
+    });
+    await db.centreSubscription.create({
+      data: { centreId: centre24A.id, planName: "Pro", maxStudents: 5, monthlyPrice: 500000, status: "ACTIVE" },
+    });
+
+    const centre24B = await db.centre.create({
+      data: { name: "Test Centre 24B", slug: "test-centre-24b", email: "admin24b@centre.com" },
+    });
+    await db.centreSubscription.create({
+      data: { centreId: centre24B.id, planName: "Pro", maxStudents: 5, monthlyPrice: 500000, status: "ACTIVE" },
+    });
+
+    // Student previously attached to Centre 24A with active seat
+    const user24 = await db.user.create({
+      data: {
+        name: "Student 24",
+        email: "student24@test.com",
+        phone: "+919876543241",
+        passwordHash: "h",
+        role: "STUDENT",
+        centreId: centre24A.id,
+      },
+    });
+    await grantCentreSeat(centre24A.id, user24.id, db);
+
+    const link24B = await db.centreInviteLink.create({
+      data: {
+        centreId: centre24B.id,
+        token: "token-cp-24b",
+        expiresAt: new Date(Date.now() + 86400000),
+      },
+    });
+
+    __setTestUser({ id: user24.id, role: "STUDENT", email: user24.email, name: user24.name });
+
+    const req24 = new NextRequest("http://localhost:3000/api/auth/complete-profile", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ phone: "+919876543999", inviteToken: "token-cp-24b" }),
+    });
+
+    const res24 = await completeProfileHandler(req24);
+    assert.equal(res24.status, 409, "Previously attached student cannot join different centre");
+    const body24 = await res24.json();
+    assert.equal(body24.success, false);
+    assert.ok(body24.error.includes("already associated with"), `Got error: ${body24.error}`);
+
+    // DB assertions
+    const user24Db = await db.user.findUnique({ where: { id: user24.id } });
+    assert.equal(user24Db?.centreId, centre24A.id, "Student must remain in Centre A");
+    assert.equal(user24Db?.phone, "+919876543241", "Phone must remain unchanged");
+
+    const seats24 = await db.centreStudentSeat.findMany({ where: { userId: user24.id } });
+    assert.equal(seats24.length, 1, "Only Centre A seat exists");
+    assert.equal(seats24[0].centreId, centre24A.id);
+
+    const link24BDb = await db.centreInviteLink.findUnique({ where: { id: link24B.id } });
+    assert.equal(link24BDb?.usedAt, null, "Centre B invite link was not consumed");
+
+    console.log("  ✓ Previously attached student cannot be moved to another centre (409 with zero changes).\n");
+
     console.log("================================================================================");
     console.log("  ALL FIX 7, 7.1, 7.2, 7.3, 7.3.1 & 7.4 ROUTE INTEGRATION TESTS PASSED!        ");
     console.log("================================================================================\n");
@@ -1841,7 +2046,8 @@ async function run() {
     console.log("- POST /api/auth/complete-profile: Expired/used invitations and links safely rejected without granting seats.");
     console.log("- POST /api/auth/complete-profile: Invite link consumes only the link, leaving pending email invitations PENDING.");
     console.log("- POST /api/auth/complete-profile: Cross-centre reassignment rejected with 409 (user, seat, link, invite remain untouched).");
-    console.log("- 100% real database transactions under pg_advisory_xact_lock(hashtext(centreId)).");
+    console.log("- POST /api/auth/complete-profile: Simultaneous cross-centre race serialized under student advisory lock (1 wins 200, 1 fails 409).");
+    console.log("- 100% real database transactions under pg_advisory_xact_lock(hashtext('student:' || userId)) and pg_advisory_xact_lock(hashtext(centreId)).");
     console.log("- Strict fail-closed isolation on 127.0.0.1:54332; zero remote Neon exposure.");
   } finally {
     try {
