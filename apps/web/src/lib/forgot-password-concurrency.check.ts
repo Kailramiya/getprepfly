@@ -58,20 +58,26 @@ function normalizePath(p: string): string {
 /**
  * Platform-appropriate check to verify whether a process with the given PID is actively running.
  * Uses process.kill(pid, 0) which tests for process existence without sending an actual terminating signal.
- * - If process exists and current user has permission: returns true.
- * - If process exists but permission denied (EPERM): returns true (process is alive).
- * - If process does not exist (ESRCH): returns false (process has exited).
+ * - A valid PID with successful process.kill(pid, 0) returns true (process is running).
+ * - EPERM returns true (process exists and is running, but current user lacks signaling permission).
+ * - ESRCH returns false (process does not exist / has exited).
+ * - Any other error is treated conservatively as still alive / unconfirmed (returns true).
+ * - A missing or invalid PID must not be treated as proof of process exit (returns true).
  */
 function isProcessAlive(pid: number | undefined | null): boolean {
-  if (!pid || typeof pid !== "number" || pid <= 0) return false;
+  if (!pid || typeof pid !== "number" || pid <= 0) {
+    // Missing or invalid PID cannot be treated as proof of exit; return true (still alive / unconfirmed)
+    return true;
+  }
   try {
     process.kill(pid, 0);
     return true;
   } catch (err: any) {
-    if (err && err.code === "EPERM") {
-      return true;
+    if (err && err.code === "ESRCH") {
+      return false;
     }
-    return false;
+    // EPERM or any other error: treat conservatively as still alive / unconfirmed
+    return true;
   }
 }
 
@@ -625,18 +631,21 @@ async function run() {
         }
 
         // Wait and poll until BOTH:
-        // 1. The test PostgreSQL port is no longer accepting connections.
-        // 2. The owned PostgreSQL process has actually exited (isProcessAlive returns false).
+        // 1. A valid owned PostgreSQL PID was available and that process has confirmed exited (isProcessAlive returns false).
+        // 2. The test PostgreSQL port is no longer accepting connections.
         const waitExitStart = Date.now();
         const timeoutMs = 8000;
         let lastProcAlive = isProcessAlive(pgPid);
         let lastPortActive = await checkPortOccupied(LOCAL_PG_PORT);
 
+        // A valid PID must be available to confirm process exit; missing PID cannot prove exit
+        const hasValidPid = Boolean(pgPid && typeof pgPid === "number" && pgPid > 0);
+
         while (Date.now() - waitExitStart < timeoutMs) {
           lastPortActive = await checkPortOccupied(LOCAL_PG_PORT);
           lastProcAlive = isProcessAlive(pgPid);
 
-          if (!lastPortActive && !lastProcAlive) {
+          if (hasValidPid && !lastProcAlive && !lastPortActive) {
             postgresConfirmedStopped = true;
             break;
           }
@@ -658,10 +667,13 @@ async function run() {
         if (postgresConfirmedStopped) {
           // Give OS file handles a brief moment to release
           await new Promise((r) => setTimeout(r, 400));
-          console.log(`Isolated PostgreSQL stopped and confirmed exited (pid: ${pgPid ?? "n/a"}, port: ${LOCAL_PG_PORT}).`);
+          console.log(`Isolated PostgreSQL stopped and confirmed exited (pid: ${pgPid}, port: ${LOCAL_PG_PORT}).`);
         } else {
+          const reason = !hasValidPid
+            ? `Owned PostgreSQL PID was unavailable (${pgPid})`
+            : `portActive: ${lastPortActive}, procAlive: ${lastProcAlive}`;
           const unconfirmedErr = new Error(
-            `Cleanup warning: PostgreSQL process (pid: ${pgPid ?? "unknown"}, port: ${LOCAL_PG_PORT}) could not be confirmed stopped (portActive: ${lastPortActive}, procAlive: ${lastProcAlive}).`
+            `Cleanup warning: PostgreSQL process (pid: ${pgPid ?? "unknown"}, port: ${LOCAL_PG_PORT}) could not be confirmed stopped (${reason}).`
           );
           console.error(unconfirmedErr.message);
           cleanupErrors.push(unconfirmedErr);
@@ -671,6 +683,7 @@ async function run() {
         cleanupErrors.push(err);
       }
     } else {
+      // No PostgreSQL instance was created / started (e.g. failure before ep initialization)
       postgresConfirmedStopped = true;
     }
 
