@@ -13,10 +13,10 @@
  *      the exact backend PIDs of the competing test operations. Asserts lock wait (granted = false) in PostgreSQL engine.
  *    - Ordering 1 (Failure Commits First): Production recordPaymentFailure(paymentEntity, tx) executes conditional
  *      update on Connection A and holds row lock. Connection B starts production fulfillPayment() and blocks.
- *      Monitor confirms Connection B is waiting on Connection A's row lock in pg_locks before Connection A commits.
+ *      Monitor confirms competing capture operation is waiting on Connection A's exact row-lock PID in pg_locks before Connection A commits.
  *    - Ordering 2 (Capture Commits First): Production fulfillPayment() executes on Connection B. An isolated test trigger
- *      holds the transaction open while holding the Payment row lock. Connection A starts production recordPaymentFailure()
- *      and blocks on the row lock. Monitor confirms Connection A's PID is waiting on the row lock before release.
+ *      holds the transaction open while holding the Payment row lock. Connection A starts production recordPaymentFailure(paymentEntity, tx)
+ *      inside an interactive transaction and blocks on the row lock. Monitor confirms Connection A transaction's exact PID is waiting on the row lock before release.
  * 3. Handler-Level Webhook Coverage: Invokes actual Next.js HTTP route handler POST from
  *    `apps/web/src/app/api/payments/webhook/route.ts` with authentic HMAC signatures and NextRequest instances.
  * 4. Service-Level Browser Verification: Invokes production service executePaymentVerification from
@@ -332,6 +332,15 @@ async function run() {
       await failureUpdateExecuted.wait();
       assert.ok(connectionAPid != null, "Connection A PID must be known");
       console.log(`  [Step 1] Connection A (PID ${connectionAPid}) executed recordPaymentFailure and holds row lock.`);
+      // Architectural note on PID observation:
+      // Production fulfillPayment() uses the application singleton `db` client, whose internal
+      // connection pool checks out an ephemeral backend connection for its interactive transaction.
+      // Therefore, the competing capture operation's backend PID cannot be known prior to execution
+      // without modifying production fulfillPayment() code.
+      // We constrain the blocking PID exactly to Connection A (connectionAPid) and assert that a
+      // distinct competing backend session (blocked_pid != connectionAPid) is actively blocked
+      // (granted = false) waiting on Connection A's transaction lock while updating "Payment".
+
       console.log("  [Step 2] Connection B called fulfillPayment(); polling pg_locks for row-lock wait...");
 
       const lockWaitObserved = await waitForRowLock(
@@ -345,10 +354,15 @@ async function run() {
         `PostgreSQL lock wait was NOT observed! No connection was blocked by PID ${connectionAPid} on Payment ${payment.id}`
       );
       assert.equal(lockWaitObserved.lockInfo.blocking_pid, connectionAPid);
+      assert.notEqual(
+        lockWaitObserved.lockInfo.blocked_pid,
+        connectionAPid,
+        "Blocked PID must be a distinct competing backend session from Connection A"
+      );
       assert.equal(lockWaitObserved.lockInfo.granted, false);
 
       console.log(
-        `  [Step 3] PostgreSQL Row Lock CONFIRMED: PID ${lockWaitObserved.lockInfo.blocked_pid} is waiting on row lock held by PID ${lockWaitObserved.lockInfo.blocking_pid} (locktype: ${lockWaitObserved.lockInfo.locktype}, mode: ${lockWaitObserved.lockInfo.mode}, granted: ${lockWaitObserved.lockInfo.granted})`
+        `  [Step 3] PostgreSQL Row Lock CONFIRMED: Competing capture operation (PID ${lockWaitObserved.lockInfo.blocked_pid}) is waiting on row lock held by Connection A (PID ${connectionAPid}) (locktype: ${lockWaitObserved.lockInfo.locktype}, mode: ${lockWaitObserved.lockInfo.mode}, granted: false)`
       );
 
       // Allow Connection A to commit status = FAILED
@@ -465,11 +479,6 @@ async function run() {
       `);
 
       try {
-        // Query Connection A's backend PID before starting failure task
-        const [{ pid: connectionAPid }] = await prismaA.$queryRawUnsafe<Array<{ pid: number }>>(
-          "SELECT pg_backend_pid() AS pid;"
-        );
-
         // Step A: Launch actual production fulfillPayment() on Connection B
         console.log("  [Step 1] Starting production fulfillPayment() on Connection B...");
         const captureTask = fulfillPayment(
@@ -487,14 +496,36 @@ async function run() {
         );
         console.log("  [Step 2] fulfillPayment has executed row update and is holding Payment row lock.");
 
-        // Step C: Start production recordPaymentFailure() on Connection A (PID connectionAPid)
-        console.log(`  [Step 3] Calling production recordPaymentFailure() on Connection A (PID ${connectionAPid})...`);
-        const failureTask = recordPaymentFailure(
-          { id: "rzp_pay_late_failed_attempt", order_id: payment.razorpayOrderId! },
-          prismaA
+        // Step C: Start production recordPaymentFailure() on Connection A inside an interactive transaction.
+        // Both the PID query and recordPaymentFailure(paymentEntity, tx) execute inside the SAME tx,
+        // guaranteeing that the recorded backend PID unambiguously belongs to the session executing the update.
+        let connectionAPid: number | null = null;
+        const failureTxStarted = new Latch();
+
+        const failureTask = prismaA.$transaction(
+          async (tx) => {
+            const [{ pid }] = await tx.$queryRawUnsafe<Array<{ pid: number }>>(
+              "SELECT pg_backend_pid() AS pid;"
+            );
+            connectionAPid = pid;
+            failureTxStarted.release();
+
+            // This conditional update executes on the same tx session and will block on the row lock
+            // held by Connection B's uncommitted fulfillPayment() transaction.
+            return recordPaymentFailure(
+              { id: "rzp_pay_late_failed_attempt", order_id: payment.razorpayOrderId! },
+              tx
+            );
+          },
+          { timeout: 15000, maxWait: 10000 }
         );
 
-        // Step D: Confirm that PID connectionAPid is specifically the one waiting on the row lock
+        // Wait until tx has started and recorded its exact backend PID
+        await failureTxStarted.wait();
+        assert.ok(connectionAPid != null, "Connection A transaction PID must be known");
+        console.log(`  [Step 3] Calling production recordPaymentFailure() on Connection A inside tx (PID ${connectionAPid})...`);
+
+        // Step D: Confirm that connectionAPid from this exact transaction is waiting on the row lock
         const rowLockWaitObserved = await waitForRowLock(
           prismaMonitor,
           { expectedBlockedPid: connectionAPid },
@@ -503,13 +534,13 @@ async function run() {
         assert.equal(
           rowLockWaitObserved.observed,
           true,
-          `PostgreSQL lock wait was NOT observed! Connection A (PID ${connectionAPid}) did not block on row lock.`
+          `PostgreSQL lock wait was NOT observed! Connection A transaction (PID ${connectionAPid}) did not block on row lock.`
         );
         assert.equal(rowLockWaitObserved.lockInfo.blocked_pid, connectionAPid);
         assert.equal(rowLockWaitObserved.lockInfo.granted, false);
 
         console.log(
-          `  [Step 4] PostgreSQL Row Lock CONFIRMED: PID ${rowLockWaitObserved.lockInfo.blocked_pid} is waiting on row lock held by PID ${rowLockWaitObserved.lockInfo.blocking_pid} (locktype: ${rowLockWaitObserved.lockInfo.locktype}, mode: ${rowLockWaitObserved.lockInfo.mode}, granted: ${rowLockWaitObserved.lockInfo.granted})`
+          `  [Step 4] PostgreSQL Row Lock CONFIRMED: Connection A tx (PID ${rowLockWaitObserved.lockInfo.blocked_pid}) is waiting on row lock held by capture tx (PID ${rowLockWaitObserved.lockInfo.blocking_pid}) (locktype: ${rowLockWaitObserved.lockInfo.locktype}, mode: ${rowLockWaitObserved.lockInfo.mode}, granted: ${rowLockWaitObserved.lockInfo.granted})`
         );
 
         // Step E: Release advisory lock using $queryRawUnsafe so fulfillPayment commits
