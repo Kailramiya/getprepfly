@@ -50,18 +50,18 @@ export function __getUserVerificationFailureHook(): (() => void) | null {
   return userVerificationFailureHook;
 }
 
-let passwordResetPreLockHook: ((meta: { email: string }) => Promise<void> | void) | null = null;
+let passwordResetPreLockHook: ((meta: { email: string; token: string }) => Promise<void> | void) | null = null;
 
 /**
  * Narrow test seam for integration tests to inject deterministic concurrency barrier before advisory lock.
  * Strictly disabled when NODE_ENV is production.
  */
-export function __setPasswordResetPreLockHook(hook: ((meta: { email: string }) => Promise<void> | void) | null) {
+export function __setPasswordResetPreLockHook(hook: ((meta: { email: string; token: string }) => Promise<void> | void) | null) {
   if (process.env.NODE_ENV === "production") return;
   passwordResetPreLockHook = hook;
 }
 
-export function __getPasswordResetPreLockHook(): ((meta: { email: string }) => Promise<void> | void) | null {
+export function __getPasswordResetPreLockHook(): ((meta: { email: string; token: string }) => Promise<void> | void) | null {
   if (process.env.NODE_ENV === "production") return null;
   return passwordResetPreLockHook;
 }

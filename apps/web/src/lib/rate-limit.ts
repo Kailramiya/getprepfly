@@ -59,6 +59,22 @@ export function clientIp(req: NextRequest): string {
   return req.headers.get("x-real-ip") || "unknown";
 }
 
+let rateLimitOverrideHook: ((name: LimiterName, identifier: string) => Promise<NextResponse | null> | NextResponse | null) | null = null;
+
+/**
+ * Narrow test seam for integration tests to simulate rate limiting deterministically.
+ * Strictly disabled in production.
+ */
+export function __setRateLimitOverrideHook(hook: ((name: LimiterName, identifier: string) => Promise<NextResponse | null> | NextResponse | null) | null) {
+  if (process.env.NODE_ENV === "production") return;
+  rateLimitOverrideHook = hook;
+}
+
+export function __getRateLimitOverrideHook(): ((name: LimiterName, identifier: string) => Promise<NextResponse | null> | NextResponse | null) | null {
+  if (process.env.NODE_ENV === "production") return null;
+  return rateLimitOverrideHook;
+}
+
 /**
  * Enforce a named rate limit for `identifier` (a user id or IP).
  * Returns a 429 NextResponse when the limit is exceeded, otherwise null.
@@ -70,6 +86,11 @@ export async function enforceRateLimit(
   name: LimiterName,
   identifier: string
 ): Promise<NextResponse | null> {
+  if (process.env.NODE_ENV !== "production" && rateLimitOverrideHook) {
+    const res = await rateLimitOverrideHook(name, identifier);
+    if (res !== null) return res;
+  }
+
   const limiter = limiters[name];
   if (!limiter) return null; // not configured — allow
 

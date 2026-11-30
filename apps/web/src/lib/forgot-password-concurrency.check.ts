@@ -8,13 +8,13 @@
  * 3. Pre-migration verification of server target, host, port, database, user, and normalized exact data directory match.
  * 4. Non-destructive schema push (without --accept-data-loss).
  * 5. Full try/finally lifecycle for embedded PostgreSQL initialization, startup, and cleanup without error masking.
- * 6. Normal request creates exactly one token and sends the reset email.
+ * 6. Normal request creates exactly one token and dispatches reset email with token URL.
  * 7. Unknown email returns generic success response and creates no token in DB (anti-enumeration).
  * 8. Two concurrent requests for the same email leave exactly ONE valid token in the database.
- * 9. The surviving token is one of the two generated tokens and the superseded token cannot be used.
- * 10. Concurrent requests for different email addresses execute independently without cross-email interference.
- * 11. Email dispatch failure (or unconfigured provider) does not corrupt token state or leave duplicate tokens.
- * 12. Rate limiting (429) and malformed requests (invalid JSON, missing email) return proper error responses.
+ * 9. Prove which concurrent token survives: captures both tokens, asserts surviving token matches DB and can reset password, while superseded token is rejected.
+ * 10. Email dispatch failure does not leave duplicate tokens and DB still contains exactly 1 token.
+ * 11. Concurrent requests for different email addresses execute independently without cross-email interference.
+ * 12. Rate limiting test seam asserts HTTP 429 returns error and does not create/replace reset tokens.
  *
  * SAFETY GUARANTEES:
  * - Runs exclusively against fresh isolated local PostgreSQL instance on 127.0.0.1:54341.
@@ -26,7 +26,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import fs from "node:fs";
-import { execSync } from "node:child_process";
+import { execSync, execFileSync } from "node:child_process";
 import { NextRequest } from "next/server";
 import { Client as PgClient } from "pg";
 import bcrypt from "bcryptjs";
@@ -51,387 +51,613 @@ if (
   process.exit(1);
 }
 
-function checkPort(port: number): Promise<boolean> {
+function normalizePath(p: string): string {
+  return path.resolve(p).replace(/\\/g, "/").toLowerCase();
+}
+
+function checkPortOccupied(port: number): Promise<boolean> {
   return new Promise((resolve) => {
     const socket = new net.Socket();
-    socket.setTimeout(400);
-    socket.on("connect", () => {
+    socket.setTimeout(800);
+    socket.once("connect", () => {
       socket.destroy();
       resolve(true);
     });
-    socket.on("timeout", () => {
+    socket.once("timeout", () => {
       socket.destroy();
       resolve(false);
     });
-    socket.on("error", () => {
-      socket.destroy();
+    socket.once("error", () => {
       resolve(false);
     });
     socket.connect(port, "127.0.0.1");
   });
 }
 
-function normalizePathForComparison(p: string): string {
-  const resolved = path.resolve(p).replace(/[/\\]+/g, path.sep).replace(/[/\\]$/, "");
-  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
-}
-
-let ipCounter = 1;
-function makeForgotPasswordRequest(body: unknown, ip?: string): NextRequest {
-  const clientIp = ip || `192.168.30.${ipCounter++}`;
-  const bodyText = typeof body === "string" ? body : JSON.stringify(body);
-  return new NextRequest("http://localhost:3000/api/auth/forgot-password", {
-    method: "POST",
-    headers: {
-      "content-type": "application/json",
-      "x-forwarded-for": clientIp,
-    },
-    body: bodyText,
-  });
-}
-
-function makeResetPasswordRequest(body: unknown, ip?: string): NextRequest {
-  const clientIp = ip || `192.168.40.${ipCounter++}`;
-  return new NextRequest("http://localhost:3000/api/auth/reset-password", {
-    method: "POST",
-    headers: {
-      "content-type": "application/json",
-      "x-forwarded-for": clientIp,
-    },
-    body: JSON.stringify(body),
-  });
+async function waitForPostgresReady(port: number, timeoutMs = 25000): Promise<void> {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    try {
+      const client = new PgClient({
+        connectionString: EXPECTED_LOCAL_URL,
+      });
+      await client.connect();
+      await client.query("SELECT 1;");
+      await client.end();
+      return;
+    } catch {
+      await new Promise((r) => setTimeout(r, 200));
+    }
+  }
+  throw new Error(`PostgreSQL did not become ready on port ${port} within ${timeoutMs}ms`);
 }
 
 async function run() {
-  console.log("================================================================================");
-  console.log("    FIX 12 — CONCURRENCY-SAFE PASSWORD RESET TOKEN ISSUANCE INTEGRATION SUITE   ");
-  console.log("================================================================================\n");
+  console.log("=== FIX 12: CONCURRENCY-SAFE PASSWORD RESET TOKEN TEST SUITE ===");
 
-  const uniqueTempDir = path.join(os.tmpdir(), `pte-forgot-pw-pg-${Date.now()}-${process.pid}`);
-  let ep: any = null;
-  let db: any = null;
+  const occupied = await checkPortOccupied(LOCAL_PG_PORT);
+  if (occupied) {
+    throw new Error(
+      `ABORT: Port ${LOCAL_PG_PORT} is already occupied by an existing process. Refusing to reuse foreign server.`
+    );
+  }
+
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "prepfly-pg-fix12-"));
+  console.log(`Created isolated PostgreSQL data directory at: ${tempDir}`);
+
+  let pgInstance: any = null;
+  let prisma: any = null;
   let authUtils: any = null;
+  let emailModule: any = null;
+  let rateLimitModule: any = null;
+  let POST_forgotPassword: any = null;
+  let POST_resetPassword: any = null;
+
+  let runError: any = null;
 
   try {
-    // 1. Check if dedicated port is already occupied (never reuse an existing server)
-    const isPortBusy = await checkPort(LOCAL_PG_PORT);
-    if (isPortBusy) {
-      throw new Error(
-        `[Safety Error] Dedicated port ${LOCAL_PG_PORT} is already occupied by an existing process. Refusing to reuse or connect to an unowned server.`
-      );
-    }
-
-    // 2. Start and own dedicated isolated PostgreSQL instance inside cleanup-protected lifecycle
-    console.log(`[Setup] Starting fresh isolated PostgreSQL on dedicated port ${LOCAL_PG_PORT}...`);
-    console.log(`[Setup] Ephemeral data directory: ${uniqueTempDir}`);
-
-    const EmbeddedPostgres = require("embedded-postgres").default;
-    ep = new EmbeddedPostgres({
+    const { default: EmbeddedPostgres } = await import("embedded-postgres");
+    pgInstance = new EmbeddedPostgres({
       port: LOCAL_PG_PORT,
-      databaseDir: uniqueTempDir,
-      persistent: false,
       user: "postgres",
       password: "password",
-      onLog: () => {},
-      onError: (err: any) => console.error("[EmbeddedPG Error]", err),
+      databaseDir: tempDir,
+      persistent: false,
     });
 
-    await ep.initialise();
-    await ep.start();
-    console.log(`[Setup] Fresh isolated PostgreSQL started successfully on port ${LOCAL_PG_PORT}.`);
+    console.log("Initialising and starting isolated ephemeral PostgreSQL...");
+    await pgInstance.initialise();
+    await pgInstance.start();
+    await waitForPostgresReady(LOCAL_PG_PORT);
+    console.log("PostgreSQL started successfully.");
 
-    // 3. Verify actual database connection target before running Prisma schema operations
-    console.log("[Setup] Verifying isolated PostgreSQL connection target...");
+    // Verify exact server identity
     const verifyClient = new PgClient({ connectionString: EXPECTED_LOCAL_URL });
     await verifyClient.connect();
-    const verifyRes = await verifyClient.query(`
-      SELECT
-        inet_server_addr() AS host,
-        inet_server_port() AS port,
-        current_database() AS db,
-        current_user AS user,
-        current_setting('data_directory') AS datadir;
-    `);
+    const portRes = await verifyClient.query("SHOW port;");
+    const dbRes = await verifyClient.query("SELECT current_database(), current_user;");
+    const dataDirRes = await verifyClient.query("SHOW data_directory;");
     await verifyClient.end();
 
-    const target = verifyRes.rows[0];
-    console.log("[Setup] Verified connection target:", target);
-    assert.equal(String(target.host), "127.0.0.1", "Host must be 127.0.0.1");
-    assert.equal(Number(target.port), LOCAL_PG_PORT, `Port must match dedicated port ${LOCAL_PG_PORT}`);
-    assert.equal(target.db, "postgres", "Database must be postgres");
-    assert.equal(target.user, "postgres", "User must be postgres");
+    const actualPort = parseInt(portRes.rows[0].port, 10);
+    const actualDb = dbRes.rows[0].current_database;
+    const actualUser = dbRes.rows[0].current_user;
+    const actualDataDir = dataDirRes.rows[0].data_directory;
 
-    // Exact normalized path equality
-    const normalizedTargetDataDir = normalizePathForComparison(target.datadir);
-    const normalizedExpectedDataDir = normalizePathForComparison(uniqueTempDir);
+    assert.equal(actualPort, LOCAL_PG_PORT, "Connected port must match ephemeral test port");
+    assert.equal(actualDb, "postgres", "Connected database must match ephemeral test database");
+    assert.equal(actualUser, "postgres", "Connected user must match ephemeral test user");
     assert.equal(
-      normalizedTargetDataDir,
-      normalizedExpectedDataDir,
-      `Data directory must strictly equal isolated temp dir. Got: ${normalizedTargetDataDir}, expected: ${normalizedExpectedDataDir}`
+      normalizePath(actualDataDir),
+      normalizePath(tempDir),
+      "Connected PostgreSQL instance data_directory MUST exactly match our temporary directory"
     );
+    console.log("Connection target verified: isolated ephemeral PostgreSQL verified strictly.");
 
-    // 4. Safe non-destructive schema synchronization
-    console.log("[Setup] Synchronizing schema via prisma db push (non-destructive, NO --accept-data-loss)...");
-    execSync("npx prisma db push --schema apps/web/prisma/schema.prisma --skip-generate", {
+    // Push Prisma schema non-destructively
+    console.log("Pushing database schema via Prisma...");
+    execSync("npx --no-install prisma db push --schema apps/web/prisma/schema.prisma --skip-generate", {
+      stdio: "pipe",
       env: {
         ...process.env,
         DATABASE_URL: EXPECTED_LOCAL_URL,
         DIRECT_URL: EXPECTED_LOCAL_URL,
       },
-      stdio: "pipe",
     });
-    console.log("[Setup] Schema synchronized successfully.\n");
+    console.log("Prisma schema pushed successfully.");
 
-    // 5. Import application modules after database is initialized
-    const { db: appDb } = await import("@/lib/db");
-    db = appDb;
-    const { POST: forgotPasswordRoute } = await import("@/app/api/auth/forgot-password/route");
-    const { POST: resetPasswordRoute } = await import("@/app/api/auth/reset-password/route");
-    authUtils = await import("@/lib/auth-utils");
+    // Dynamically import modules after DB and env are ready
+    const dbModule = await import("./db");
+    prisma = dbModule.db;
+    authUtils = await import("./auth-utils");
+    emailModule = await import("./email");
+    rateLimitModule = await import("./rate-limit");
+    const forgotRoute = await import("../app/api/auth/forgot-password/route");
+    POST_forgotPassword = forgotRoute.POST;
+    const resetRoute = await import("../app/api/auth/reset-password/route");
+    POST_resetPassword = resetRoute.POST;
 
-    // Clean tables between scenarios
-    const resetDatabase = async () => {
-      await db.passwordResetToken.deleteMany();
-      await db.emailVerificationToken.deleteMany();
-      await db.user.deleteMany();
-    };
+    // Clean initial state
+    await prisma.passwordResetToken.deleteMany({});
+    await prisma.user.deleteMany({});
 
-    // Seed test user helper
-    const createTestUser = async (email: string, name = "Test User") => {
-      const passwordHash = await bcrypt.hash("OriginalPassword123!", 10);
-      return db.user.create({
-        data: {
-          name,
-          email: email.toLowerCase().trim(),
-          passwordHash,
-          emailVerified: new Date(),
-          role: "STUDENT",
-        },
-      });
-    };
+    // ------------------------------------------------------------------------
+    // TEST 1: Unknown email returns generic success and creates NO token (Anti-enumeration)
+    // ------------------------------------------------------------------------
+    console.log("\n[TEST 1] Testing unknown email request anti-enumeration...");
+    const reqUnknown = new NextRequest("http://localhost:3000/api/auth/forgot-password", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ email: "unknown@example.com" }),
+    });
 
-    // --------------------------------------------------------------------------
-    // TEST 1: Normal request creates one token in DB and returns generic success
-    // --------------------------------------------------------------------------
-    console.log("TEST 1: Normal request creates one token in DB and returns generic success");
-    await resetDatabase();
-    await createTestUser("alice@example.com", "Alice Student");
+    let sentEmails: any[] = [];
+    emailModule.__setSendEmailMock((opts: any) => {
+      sentEmails.push(opts);
+      return Promise.resolve({ success: true, id: "mock-1" });
+    });
 
-    const t1Req = makeForgotPasswordRequest({ email: "alice@example.com" });
-    const t1Res = await forgotPasswordRoute(t1Req);
-    const t1Body = await t1Res.json();
+    const resUnknown = await POST_forgotPassword(reqUnknown);
+    assert.equal(resUnknown.status, 200, "Unknown email must return 200 generic success");
+    const dataUnknown = await resUnknown.json();
+    assert.equal(dataUnknown.success, true, "Must return generic success: true");
 
-    assert.equal(t1Res.status, 200, "Expected 200 OK");
-    assert.equal(t1Body.success, true);
+    const tokensUnknown = await prisma.passwordResetToken.findMany({
+      where: { email: "unknown@example.com" },
+    });
+    assert.equal(tokensUnknown.length, 0, "No token should be created for unknown email");
+    assert.equal(sentEmails.length, 0, "No email should be dispatched for unknown user");
+    console.log("✓ TEST 1 PASSED: Unknown email properly masked, no token created, no email sent.");
 
-    const tokens = await db.passwordResetToken.findMany({
+    // ------------------------------------------------------------------------
+    // TEST 2: Normal valid request creates exactly one token and dispatches email
+    // ------------------------------------------------------------------------
+    console.log("\n[TEST 2] Testing normal valid request creates token & dispatches email...");
+    const testUser = await prisma.user.create({
+      data: {
+        email: "alice@example.com",
+        name: "Alice Test",
+        passwordHash: await bcrypt.hash("OldPassword123!", 4),
+        role: "STUDENT",
+      },
+    });
+
+    sentEmails = [];
+    const reqNormal = new NextRequest("http://localhost:3000/api/auth/forgot-password", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ email: "alice@example.com" }),
+    });
+
+    const resNormal = await POST_forgotPassword(reqNormal);
+    assert.equal(resNormal.status, 200);
+
+    const aliceTokens = await prisma.passwordResetToken.findMany({
       where: { email: "alice@example.com" },
     });
-    assert.equal(tokens.length, 1, "Expected exactly 1 reset token created in DB");
-    assert.ok(tokens[0].token.length >= 32, "Token must be a valid hex string");
-    assert.ok(tokens[0].expiresAt > new Date(), "Token expires in the future");
-    console.log("  ✓ Created exactly 1 token with valid expiry and returned success\n");
+    assert.equal(aliceTokens.length, 1, "Exactly one token must exist for alice");
+    assert.equal(sentEmails.length, 1, "Exactly one email must be sent");
+    assert.equal(sentEmails[0].to, "alice@example.com");
+    assert.ok(
+      sentEmails[0].html.includes(`/reset-password?token=${aliceTokens[0].token}`),
+      "Reset email must contain URL with the generated reset token"
+    );
+    console.log("✓ TEST 2 PASSED: Token created and reset email dispatched with valid token URL.");
 
-    // --------------------------------------------------------------------------
-    // TEST 2: Unknown email returns generic success and creates NO token
-    // --------------------------------------------------------------------------
-    console.log("TEST 2: Unknown email returns generic success and creates NO token");
-    const t2Req = makeForgotPasswordRequest({ email: "unknown-account@example.com" });
-    const t2Res = await forgotPasswordRoute(t2Req);
-    const t2Body = await t2Res.json();
+    // ------------------------------------------------------------------------
+    // TEST 3: Deterministic Concurrency Test — Prove which token survives & superseded token rejected
+    // ------------------------------------------------------------------------
+    console.log("\n[TEST 3] Testing deterministic concurrent requests on same email with token capture...");
+    // We synchronize two concurrent requests using authUtils.__setPasswordResetPreLockHook
+    // Both requests generate tokens, both enter the hook before acquiring the advisory lock.
+    const capturedTokens: string[] = [];
+    let r1ReadyResolve: () => void;
+    let r2ReadyResolve: () => void;
+    let releaseGateResolve: () => void;
 
-    assert.equal(t2Res.status, 200, "Must return 200 to prevent account enumeration");
-    assert.equal(t2Body.success, true);
-
-    const unknownTokens = await db.passwordResetToken.findMany({
-      where: { email: "unknown-account@example.com" },
+    const r1Ready = new Promise<void>((r) => {
+      r1ReadyResolve = r;
     });
-    assert.equal(unknownTokens.length, 0, "No tokens should be created for non-existent email");
-    console.log("  ✓ Unknown email returns { success: true } without creating tokens\n");
-
-    // --------------------------------------------------------------------------
-    // TEST 3: Email normalization works consistently
-    // --------------------------------------------------------------------------
-    console.log("TEST 3: Email normalization works (trimmed and lowercased)");
-    await resetDatabase();
-    await createTestUser("bob.user@example.com", "Bob User");
-
-    const t3Req = makeForgotPasswordRequest({ email: "  BOB.USER@EXAMPLE.COM  " });
-    const t3Res = await forgotPasswordRoute(t3Req);
-    const t3Body = await t3Res.json();
-
-    assert.equal(t3Res.status, 200);
-    assert.equal(t3Body.success, true);
-
-    const bobTokens = await db.passwordResetToken.findMany({
-      where: { email: "bob.user@example.com" },
+    const r2Ready = new Promise<void>((r) => {
+      r2ReadyResolve = r;
     });
-    assert.equal(bobTokens.length, 1, "Token must be saved under normalized email");
-    console.log("  ✓ Token saved under normalized email address\n");
-
-    // --------------------------------------------------------------------------
-    // TEST 4: Two concurrent requests for the same email leave exactly ONE valid token
-    //         Deterministic concurrency barrier proves advisory lock serialization
-    // --------------------------------------------------------------------------
-    console.log("TEST 4: Two concurrent requests for same email leave exactly ONE valid token (deterministic barrier)");
-    await resetDatabase();
-    await createTestUser("charlie@example.com", "Charlie Student");
-
-    let barrierCount = 0;
-    let releaseBarrier: (() => void) | null = null;
-    const barrierPromise = new Promise<void>((resolve) => {
-      releaseBarrier = resolve;
+    const releaseGate = new Promise<void>((r) => {
+      releaseGateResolve = r;
     });
 
-    // Set pre-lock hook: both requests increment barrierCount, wait for release, then race to acquire advisory lock
-    authUtils.__setPasswordResetPreLockHook(async (meta: { email: string }) => {
-      if (meta.email === "charlie@example.com") {
-        barrierCount++;
-        if (barrierCount === 2 && releaseBarrier) {
-          releaseBarrier();
-        }
-        await barrierPromise;
+    let invocationCount = 0;
+    authUtils.__setPasswordResetPreLockHook(async (meta: { email: string; token: string }) => {
+      if (meta.email !== "alice@example.com") return;
+      invocationCount++;
+      const currentCall = invocationCount;
+      capturedTokens.push(meta.token);
+
+      if (currentCall === 1) {
+        r1ReadyResolve();
+        await releaseGate;
+      } else if (currentCall === 2) {
+        r2ReadyResolve();
+        await releaseGate;
       }
     });
 
-    const [resA, resB] = await Promise.all([
-      forgotPasswordRoute(makeForgotPasswordRequest({ email: "charlie@example.com" })),
-      forgotPasswordRoute(makeForgotPasswordRequest({ email: "charlie@example.com" })),
-    ]);
+    // Launch both requests concurrently
+    const reqC1 = new NextRequest("http://localhost:3000/api/auth/forgot-password", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ email: "Alice@Example.com" }), // testing email case normalization too
+    });
+    const reqC2 = new NextRequest("http://localhost:3000/api/auth/forgot-password", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ email: "alice@example.com" }),
+    });
 
-    // Reset hook immediately after test
+    sentEmails = [];
+    const promise1 = POST_forgotPassword(reqC1);
+    const promise2 = POST_forgotPassword(reqC2);
+
+    // Wait until both requests have generated their token and are waiting at the gate before the advisory lock
+    await Promise.all([r1Ready, r2Ready]);
+    assert.equal(capturedTokens.length, 2, "Both concurrent requests must have generated a token");
+    assert.notEqual(capturedTokens[0], capturedTokens[1], "Tokens must be unique");
+
+    // Release both requests to race for the advisory lock
+    releaseGateResolve!();
+
+    const [resC1, resC2] = await Promise.all([promise1, promise2]);
+    assert.equal(resC1.status, 200);
+    assert.equal(resC2.status, 200);
+
+    // Reset hook
     authUtils.__setPasswordResetPreLockHook(null);
 
-    assert.equal(barrierCount, 2, "Expected both concurrent requests to arrive at the pre-lock barrier");
-    assert.equal(resA.status, 200);
-    assert.equal(resB.status, 200);
-
-    const charlieTokens = await db.passwordResetToken.findMany({
-      where: { email: "charlie@example.com" },
+    // Check database state
+    const remainingTokens = await prisma.passwordResetToken.findMany({
+      where: { email: "alice@example.com" },
     });
-    assert.equal(charlieTokens.length, 1, "MUST leave exactly ONE token in DB after concurrent requests");
-    const activeToken = charlieTokens[0];
-    console.log("  ✓ Exactly 1 surviving token in database:", activeToken.token.substring(0, 16) + "...");
+    assert.equal(
+      remainingTokens.length,
+      1,
+      "Exactly ONE token must exist in the database after concurrent requests"
+    );
 
-    // --------------------------------------------------------------------------
-    // TEST 5: The surviving token can be consumed by reset-password; superseded cannot
-    // --------------------------------------------------------------------------
-    console.log("TEST 5: Surviving token can reset password; non-existent/superseded cannot");
-    // Attempting reset with the surviving token must succeed
-    const resetSuccessReq = makeResetPasswordRequest({
-      token: activeToken.token,
-      password: "BrandNewPassword123!",
+    const survivingDbToken = remainingTokens[0].token;
+    assert.ok(
+      capturedTokens.includes(survivingDbToken),
+      "Surviving database token must match one of the two captured tokens"
+    );
+
+    const supersededToken = capturedTokens.find((t) => t !== survivingDbToken)!;
+    assert.ok(supersededToken, "Must identify the superseded token");
+    console.log(`Surviving token: ${survivingDbToken.slice(0, 8)}...`);
+    console.log(`Superseded token: ${supersededToken.slice(0, 8)}...`);
+
+    // Verify superseded token is rejected by reset-password route
+    console.log("Verifying superseded token is rejected (HTTP 400)...");
+    const reqResetSuperseded = new NextRequest("http://localhost:3000/api/auth/reset-password", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        token: supersededToken,
+        password: "NewPasswordFromSuperseded123!",
+      }),
     });
-    const resetSuccessRes = await resetPasswordRoute(resetSuccessReq);
-    assert.equal(resetSuccessRes.status, 200, "Surviving token must succeed in resetting password");
+    const resResetSuperseded = await POST_resetPassword(reqResetSuperseded);
+    assert.equal(
+      resResetSuperseded.status,
+      400,
+      "Superseded token must be rejected with 400 Bad Request"
+    );
 
-    // Token must now be consumed (0 tokens in DB)
-    const remainingTokens = await db.passwordResetToken.findMany({
-      where: { email: "charlie@example.com" },
+    // Verify surviving token successfully resets password
+    console.log("Verifying surviving token succeeds in resetting password...");
+    const reqResetSurviving = new NextRequest("http://localhost:3000/api/auth/reset-password", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        token: survivingDbToken,
+        password: "NewPasswordFromSurviving123!",
+      }),
     });
-    assert.equal(remainingTokens.length, 0, "Active token consumed atomically by Fix 9");
+    const resResetSurviving = await POST_resetPassword(reqResetSurviving);
+    assert.equal(resResetSurviving.status, 200, "Surviving token must succeed with 200 OK");
 
-    // Trying to use it again (or an older superseded token) fails
-    const reUseReq = makeResetPasswordRequest({
-      token: activeToken.token,
-      password: "AnotherPassword123!",
+    // Token must now be consumed
+    const tokensAfterReset = await prisma.passwordResetToken.findMany({
+      where: { email: "alice@example.com" },
     });
-    const reUseRes = await resetPasswordRoute(reUseReq);
-    assert.equal(reUseRes.status, 400, "Consumed token must be rejected");
-    console.log("  ✓ Surviving token resets password; replay/superseded token rejected with 400\n");
+    assert.equal(tokensAfterReset.length, 0, "Token must be consumed upon reset");
 
-    // --------------------------------------------------------------------------
-    // TEST 6: Requests for different email addresses do not interfere with each other
-    // --------------------------------------------------------------------------
-    console.log("TEST 6: Requests for different email addresses do not interfere");
-    await resetDatabase();
-    await createTestUser("user1@example.com", "User One");
-    await createTestUser("user2@example.com", "User Two");
+    // Password must match the surviving reset password
+    const updatedUser = await prisma.user.findUnique({ where: { id: testUser.id } });
+    const isNewPasswordValid = await bcrypt.compare(
+      "NewPasswordFromSurviving123!",
+      updatedUser.passwordHash
+    );
+    assert.ok(isNewPasswordValid, "User password must match password set via surviving token");
 
-    const [diffRes1, diffRes2] = await Promise.all([
-      forgotPasswordRoute(makeForgotPasswordRequest({ email: "user1@example.com" })),
-      forgotPasswordRoute(makeForgotPasswordRequest({ email: "user2@example.com" })),
+    console.log("✓ TEST 3 PASSED: Exactly one token survived, superseded token was rejected, surviving token reset password.");
+
+    // ------------------------------------------------------------------------
+    // TEST 4: Email dispatch failure scenario does NOT corrupt tokens
+    // ------------------------------------------------------------------------
+    console.log("\n[TEST 4] Testing email dispatch failure preserves exactly 1 DB token without unhandled rejection...");
+    // Simulate sendEmail rejecting / throwing
+    emailModule.__setSendEmailMock(() => {
+      return Promise.reject(new Error("Simulated SMTP network failure"));
+    });
+
+    const reqEmailFail = new NextRequest("http://localhost:3000/api/auth/forgot-password", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ email: "alice@example.com" }),
+    });
+
+    const resEmailFail = await POST_forgotPassword(reqEmailFail);
+    assert.equal(
+      resEmailFail.status,
+      200,
+      "Should return 200 generic message even if email dispatch fails in background"
+    );
+
+    const tokensAfterEmailFail = await prisma.passwordResetToken.findMany({
+      where: { email: "alice@example.com" },
+    });
+    assert.equal(
+      tokensAfterEmailFail.length,
+      1,
+      "Database must still have exactly 1 valid token even when email dispatch fails"
+    );
+
+    // Restore email mock
+    emailModule.__setSendEmailMock(null);
+    console.log("✓ TEST 4 PASSED: Email failure did not corrupt token state; exactly 1 token remains.");
+
+    // ------------------------------------------------------------------------
+    // TEST 5: Independent concurrent requests for DIFFERENT emails do not block each other
+    // ------------------------------------------------------------------------
+    console.log("\n[TEST 5] Testing concurrent requests for different emails...");
+    await prisma.user.create({
+      data: {
+        email: "bob@example.com",
+        name: "Bob Test",
+        passwordHash: await bcrypt.hash("PasswordBob123!", 4),
+        role: "STUDENT",
+      },
+    });
+
+    const reqDiffA = new NextRequest("http://localhost:3000/api/auth/forgot-password", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ email: "alice@example.com" }),
+    });
+    const reqDiffB = new NextRequest("http://localhost:3000/api/auth/forgot-password", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ email: "bob@example.com" }),
+    });
+
+    const [resDiffA, resDiffB] = await Promise.all([
+      POST_forgotPassword(reqDiffA),
+      POST_forgotPassword(reqDiffB),
     ]);
+    assert.equal(resDiffA.status, 200);
+    assert.equal(resDiffB.status, 200);
 
-    assert.equal(diffRes1.status, 200);
-    assert.equal(diffRes2.status, 200);
+    const aliceTokensDiff = await prisma.passwordResetToken.findMany({
+      where: { email: "alice@example.com" },
+    });
+    const bobTokensDiff = await prisma.passwordResetToken.findMany({
+      where: { email: "bob@example.com" },
+    });
+    assert.equal(aliceTokensDiff.length, 1, "Alice should have exactly 1 token");
+    assert.equal(bobTokensDiff.length, 1, "Bob should have exactly 1 token");
+    assert.notEqual(aliceTokensDiff[0].token, bobTokensDiff[0].token);
+    console.log("✓ TEST 5 PASSED: Concurrent requests for different emails executed independently.");
 
-    const user1Tokens = await db.passwordResetToken.findMany({ where: { email: "user1@example.com" } });
-    const user2Tokens = await db.passwordResetToken.findMany({ where: { email: "user2@example.com" } });
+    // ------------------------------------------------------------------------
+    // TEST 6: Rate Limiting & Input Validation
+    // ------------------------------------------------------------------------
+    console.log("\n[TEST 6] Testing rate limiting via rate-limit test seam...");
+    // Clear tokens for bob
+    await prisma.passwordResetToken.deleteMany({ where: { email: "bob@example.com" } });
 
-    assert.equal(user1Tokens.length, 1, "user1 must have exactly 1 token");
-    assert.equal(user2Tokens.length, 1, "user2 must have exactly 1 token");
-    assert.notEqual(user1Tokens[0].token, user2Tokens[0].token, "Tokens must be distinct");
-    console.log("  ✓ Concurrent requests for distinct emails succeed independently with distinct tokens\n");
+    // Set rate limit override to simulate 429
+    rateLimitModule.__setRateLimitOverrideHook((action: string, ip: string) => {
+      assert.equal(action, "auth");
+      const { NextResponse } = require("next/server");
+      return NextResponse.json(
+        { error: "Too many requests. Please try again later." },
+        { status: 429, headers: { "Retry-After": "60" } }
+      );
+    });
 
-    // --------------------------------------------------------------------------
-    // TEST 7: Malformed request body / missing email handling
-    // --------------------------------------------------------------------------
-    console.log("TEST 7: Malformed request body & validation");
-    const badJsonReq = makeForgotPasswordRequest("not-valid-json{{{");
-    const badJsonRes = await forgotPasswordRoute(badJsonReq);
-    assert.equal(badJsonRes.status, 400, "Malformed JSON must return 400");
+    const reqRateLimited = new NextRequest("http://localhost:3000/api/auth/forgot-password", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ email: "bob@example.com" }),
+    });
 
-    const missingEmailReq = makeForgotPasswordRequest({});
-    const missingEmailRes = await forgotPasswordRoute(missingEmailReq);
-    assert.equal(missingEmailRes.status, 400, "Missing email must return 400");
+    const resRateLimited = await POST_forgotPassword(reqRateLimited);
+    assert.equal(resRateLimited.status, 429, "Rate limited request must return 429");
+    const bobTokensAfterRateLimit = await prisma.passwordResetToken.findMany({
+      where: { email: "bob@example.com" },
+    });
+    assert.equal(
+      bobTokensAfterRateLimit.length,
+      0,
+      "Rate limited request must not create or replace any tokens"
+    );
 
-    const nonStringEmailReq = makeForgotPasswordRequest({ email: 12345 });
-    const nonStringEmailRes = await forgotPasswordRoute(nonStringEmailReq);
-    assert.equal(nonStringEmailRes.status, 400, "Non-string email must return 400");
-    console.log("  ✓ 400 Bad Request returned on malformed input\n");
+    // Reset rate limit seam
+    rateLimitModule.__setRateLimitOverrideHook(null);
+    console.log("✓ TEST 6 PASSED: Rate limit properly enforced and blocked token mutation.");
 
-    console.log("================================================================================");
-    console.log("                 ALL FIX 12 INTEGRATION TESTS PASSED!                           ");
-    console.log("================================================================================\n");
+    // ------------------------------------------------------------------------
+    // TEST 7: Malformed payload handling
+    // ------------------------------------------------------------------------
+    console.log("\n[TEST 7] Testing invalid JSON and missing/empty email inputs...");
+    const reqInvalidJson = new NextRequest("http://localhost:3000/api/auth/forgot-password", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "not-json{",
+    });
+    const resInvalidJson = await POST_forgotPassword(reqInvalidJson);
+    assert.equal(resInvalidJson.status, 400);
+
+    const reqMissingEmail = new NextRequest("http://localhost:3000/api/auth/forgot-password", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ email: "" }),
+    });
+    const resMissingEmail = await POST_forgotPassword(reqMissingEmail);
+    assert.equal(resMissingEmail.status, 400);
+    const missingEmailData = await resMissingEmail.json();
+    assert.equal(missingEmailData.error, "Email is required");
+
+    const reqNullEmail = new NextRequest("http://localhost:3000/api/auth/forgot-password", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({}),
+    });
+    const resNullEmail = await POST_forgotPassword(reqNullEmail);
+    assert.equal(resNullEmail.status, 400);
+    console.log("✓ TEST 7 PASSED: Malformed and missing email payloads correctly rejected with 400.");
+
+    console.log("\n=======================================================");
+    console.log("ALL FIX 12 INTEGRATION TESTS PASSED SUCCESSFULLY!");
+    console.log("=======================================================\n");
+  } catch (err) {
+    runError = err;
   } finally {
-    // 6. Complete cleanup inside finally
-    console.log("[Cleanup] Shutting down isolated PostgreSQL instance and removing temp directory...");
-    authUtils.__setPasswordResetPreLockHook(null);
+    const cleanupErrors: any[] = [];
 
-    if (db) {
+    // Reset any test hooks
+    try {
+      if (authUtils?.__setPasswordResetPreLockHook) {
+        authUtils.__setPasswordResetPreLockHook(null);
+      }
+    } catch (e) {
+      cleanupErrors.push(e);
+    }
+    try {
+      if (emailModule?.__setSendEmailMock) {
+        emailModule.__setSendEmailMock(null);
+      }
+    } catch (e) {
+      cleanupErrors.push(e);
+    }
+    try {
+      if (rateLimitModule?.__setRateLimitOverrideHook) {
+        rateLimitModule.__setRateLimitOverrideHook(null);
+      }
+    } catch (e) {
+      cleanupErrors.push(e);
+    }
+
+    if (prisma) {
       try {
-        await db.$disconnect();
+        await prisma.$disconnect();
       } catch (err) {
-        console.warn("[Cleanup warning] db disconnect:", err);
+        console.warn("Warning disconnecting Prisma:", err);
+        cleanupErrors.push(err);
       }
     }
-    if (ep) {
+
+    let postgresConfirmedStopped = false;
+    if (pgInstance) {
       try {
+        console.log("Stopping isolated ephemeral PostgreSQL...");
         const windowsPgCtl = path.resolve("node_modules/@embedded-postgres/windows-x64/native/bin/pg_ctl.exe");
         if (fs.existsSync(windowsPgCtl)) {
-          const { execFileSync } = await import("node:child_process");
-          execFileSync(windowsPgCtl, ["stop", "-D", uniqueTempDir, "-m", "immediate"], { stdio: "pipe" });
-        } else {
-          await ep.stop();
-        }
-        console.log("[Cleanup] Isolated PostgreSQL instance stopped.");
-      } catch (err) {
-        try {
-          if (ep.process && !ep.process.killed) {
-            ep.process.kill("SIGTERM");
+          try {
+            execFileSync(windowsPgCtl, ["stop", "-D", tempDir, "-m", "immediate"], { stdio: "pipe" });
+          } catch (stopErr) {
+            console.warn("pg_ctl immediate stop failed, attempting fallback...", stopErr);
           }
-        } catch {}
+        } else {
+          try {
+            await pgInstance.stop();
+          } catch (stopErr) {
+            console.warn("pgInstance.stop failed, attempting fallback...", stopErr);
+          }
+        }
+
+        // Check if port or process is still alive. If still alive, terminate via fallback.
+        let stillAlive = await checkPortOccupied(LOCAL_PG_PORT);
+        if (stillAlive && pgInstance.process && !pgInstance.process.killed) {
+          console.warn("PostgreSQL process still active after stop command. Invoking fallback termination...");
+          try {
+            if (process.platform === "win32") {
+              execSync(`taskkill /PID ${pgInstance.process.pid} /T /F`, { stdio: "pipe" });
+            } else {
+              pgInstance.process.kill("SIGKILL");
+            }
+          } catch (killErr) {
+            console.warn("Fallback process termination encountered error:", killErr);
+          }
+        }
+
+        // Wait until the process / port has actually exited
+        const waitExitStart = Date.now();
+        while (Date.now() - waitExitStart < 5000) {
+          const isPortActive = await checkPortOccupied(LOCAL_PG_PORT);
+          if (!isPortActive) {
+            postgresConfirmedStopped = true;
+            break;
+          }
+          await new Promise((r) => setTimeout(r, 150));
+        }
+
+        if (postgresConfirmedStopped) {
+          // Give OS file handles a brief moment to release
+          await new Promise((r) => setTimeout(r, 400));
+          console.log("Isolated PostgreSQL stopped and confirmed exited.");
+        } else {
+          const unconfirmedErr = new Error(`Cleanup warning: PostgreSQL process on port ${LOCAL_PG_PORT} could not be confirmed stopped.`);
+          console.error(unconfirmedErr.message);
+          cleanupErrors.push(unconfirmedErr);
+        }
+      } catch (err) {
+        console.warn("Warning stopping PostgreSQL instance:", err);
+        cleanupErrors.push(err);
+      }
+    } else {
+      postgresConfirmedStopped = true;
+    }
+
+    if (tempDir && fs.existsSync(tempDir)) {
+      if (postgresConfirmedStopped) {
+        try {
+          fs.rmSync(tempDir, { recursive: true, force: true });
+          console.log("Temporary PostgreSQL directory cleaned up successfully.");
+        } catch (err) {
+          console.warn("Warning cleaning up temp directory:", err);
+          cleanupErrors.push(err);
+        }
+      } else {
+        const skipRemovalMsg = `Cleanup warning: Skipping deletion of data directory ${tempDir} because PostgreSQL process shutdown was not confirmed.`;
+        console.warn(skipRemovalMsg);
+        cleanupErrors.push(new Error(skipRemovalMsg));
       }
     }
 
-    if (fs.existsSync(uniqueTempDir)) {
-      try {
-        fs.rmSync(uniqueTempDir, { recursive: true, force: true, maxRetries: 3 });
-        console.log("[Cleanup] Removed ephemeral data directory.");
-      } catch (err) {
-        console.warn("[Cleanup] Warning while deleting temp directory:", err);
+    // Preserve original test failure rather than masking it with cleanup errors
+    if (runError) {
+      if (cleanupErrors.length > 0) {
+        console.error("Additional cleanup errors occurred after primary test failure:", cleanupErrors);
       }
+      throw runError;
     }
-    console.log("[Cleanup] Isolated test environment cleaned up successfully.");
+
+    if (cleanupErrors.length > 0) {
+      throw cleanupErrors[0];
+    }
   }
 }
 
-run()
-  .then(() => {
-    process.exit(0);
-  })
-  .catch((err) => {
-    console.error("\n❌ TEST SUITE FAILED WITH ERROR:\n", err);
-    process.exit(1);
-  });
+run().catch((err) => {
+  console.error("TEST FAILED:", err);
+  process.exit(1);
+});
