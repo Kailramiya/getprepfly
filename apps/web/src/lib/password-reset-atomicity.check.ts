@@ -1,18 +1,19 @@
 /**
- * FIX 9.1 — STRICTLY ISOLATED INTEGRATION SUITE
- * ATOMIC PASSWORD RESET TOKEN CONSUMPTION
+ * FIX 9.2 — STRICTLY ISOLATED INTEGRATION SUITE
+ * ATOMIC PASSWORD RESET TOKEN CONSUMPTION & TOKEN-READ RACE PROOF
  *
  * Verifies:
  * 1. Dedicated ephemeral PostgreSQL server on dedicated port (54338) with unique temp data directory.
  * 2. Fail-safe rejection if port is occupied (never reuses existing server).
- * 3. Pre-migration verification of server target, host, port, database, user, and data directory.
+ * 3. Pre-migration verification of server target, host, port, database, user, and normalized exact data directory match.
  * 4. Non-destructive schema push (without --accept-data-loss).
- * 5. Automatic cleanup on exit/failure (pg_ctl shutdown & temp dir deletion).
- * 6. Valid token resets password, sets activeSessionId: null, and consumes token.
- * 7. Expired token is rejected (HTTP 400) and cleaned up; password unchanged.
- * 8. Invalid/nonexistent token is rejected (HTTP 400).
- * 9. Reusing an already-consumed token is rejected (HTTP 400).
- * 10. Concurrent requests racing for same token with synchronization barrier (exactly 1 winner, loser rejected).
+ * 5. Full try/finally lifecycle for embedded PostgreSQL initialization, startup, and cleanup without error masking.
+ * 6. Test 5 Token-Read Concurrency Seam: both transactions demonstrably read the same valid reset token
+ *    before either executes conditional deleteMany, proving the token-read race condition.
+ * 7. Valid token resets password, sets activeSessionId: null, and consumes token.
+ * 8. Expired token is rejected (HTTP 400) and cleaned up; password unchanged.
+ * 9. Invalid/nonexistent token is rejected (HTTP 400).
+ * 10. Reusing an already-consumed token is rejected (HTTP 400).
  * 11. Password update failure triggers full transaction rollback (token remains unconsumed and usable on retry).
  * 12. Non-existent user rolls back token consumption and returns HTTP 400 without leaking account existence.
  * 13. Schema validation and password policy enforcement.
@@ -41,7 +42,7 @@ process.env.DIRECT_URL = EXPECTED_LOCAL_URL;
 (process.env as any).NODE_ENV = "test";
 process.env.NEXTAUTH_URL = "http://localhost:3000";
 
-// Hard safety guard
+// Hard safety guard against remote databases
 if (
   process.env.DATABASE_URL !== EXPECTED_LOCAL_URL ||
   process.env.DIRECT_URL !== EXPECTED_LOCAL_URL ||
@@ -73,6 +74,11 @@ function checkPort(port: number): Promise<boolean> {
   });
 }
 
+function normalizePathForComparison(p: string): string {
+  const resolved = path.resolve(p).replace(/[/\\]+/g, path.sep).replace(/[/\\]$/, "");
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
 let ipCounter = 1;
 function makeResetRequest(body: unknown, ip?: string): NextRequest {
   const clientIp = ip || `192.168.10.${ipCounter++}`;
@@ -88,43 +94,44 @@ function makeResetRequest(body: unknown, ip?: string): NextRequest {
 
 async function run() {
   console.log("================================================================================");
-  console.log("    FIX 9.1 — STRICTLY ISOLATED PASSWORD RESET ATOMICITY INTEGRATION SUITE      ");
+  console.log("    FIX 9.2 — STRICTLY ISOLATED PASSWORD RESET ATOMICITY & RACE PROOF SUITE     ");
   console.log("================================================================================\n");
 
   const uniqueTempDir = path.join(os.tmpdir(), `pte-pw-reset-pg-${Date.now()}-${process.pid}`);
-
-  // 1. Check if dedicated port is already occupied (never reuse an existing server)
-  const isPortBusy = await checkPort(LOCAL_PG_PORT);
-  if (isPortBusy) {
-    console.error(`[Safety Error] Dedicated port ${LOCAL_PG_PORT} is already occupied by an existing process.`);
-    console.error("[Safety Error] Refusing to reuse or connect to an unowned server. Exiting safely.");
-    process.exit(1);
-  }
-
-  // 2. Start and own our dedicated isolated PostgreSQL instance
-  console.log(`[Setup] Starting fresh isolated PostgreSQL on dedicated port ${LOCAL_PG_PORT}...`);
-  console.log(`[Setup] Ephemeral data directory: ${uniqueTempDir}`);
-
-  const EmbeddedPostgres = require("embedded-postgres").default;
-  const ep = new EmbeddedPostgres({
-    port: LOCAL_PG_PORT,
-    databaseDir: uniqueTempDir,
-    persistent: false,
-    user: "postgres",
-    password: "password",
-    onLog: () => {},
-    onError: (err: any) => console.error("[EmbeddedPG Error]", err),
-  });
-
-  await ep.initialise();
-  await ep.start();
-  console.log(`[Setup] Fresh isolated PostgreSQL started successfully on port ${LOCAL_PG_PORT}.`);
-
+  let ep: any = null;
   let db: PrismaClient | null = null;
-  let resetPasswordHandler: any = null;
-  let setPasswordUpdateFailureHook: any = null;
+  let originalTransaction: any = null;
+  let postTokenReadHook: (() => Promise<void>) | null = null;
+  let setPasswordUpdateFailureHook: ((hook: (() => void) | null) => void) | null = null;
 
   try {
+    // 1. Check if dedicated port is already occupied (never reuse an existing server)
+    const isPortBusy = await checkPort(LOCAL_PG_PORT);
+    if (isPortBusy) {
+      throw new Error(
+        `[Safety Error] Dedicated port ${LOCAL_PG_PORT} is already occupied by an existing process. Refusing to reuse or connect to an unowned server.`
+      );
+    }
+
+    // 2. Start and own dedicated isolated PostgreSQL instance inside cleanup-protected lifecycle
+    console.log(`[Setup] Starting fresh isolated PostgreSQL on dedicated port ${LOCAL_PG_PORT}...`);
+    console.log(`[Setup] Ephemeral data directory: ${uniqueTempDir}`);
+
+    const EmbeddedPostgres = require("embedded-postgres").default;
+    ep = new EmbeddedPostgres({
+      port: LOCAL_PG_PORT,
+      databaseDir: uniqueTempDir,
+      persistent: false,
+      user: "postgres",
+      password: "password",
+      onLog: () => {},
+      onError: (err: any) => console.error("[EmbeddedPG Error]", err),
+    });
+
+    await ep.initialise();
+    await ep.start();
+    console.log(`[Setup] Fresh isolated PostgreSQL started successfully on port ${LOCAL_PG_PORT}.`);
+
     // 3. Verify actual database connection target before running Prisma schema operations
     console.log("[Setup] Verifying isolated PostgreSQL connection target...");
     const verifyClient = new PgClient({ connectionString: EXPECTED_LOCAL_URL });
@@ -146,13 +153,15 @@ async function run() {
     assert.equal(target.db, "postgres", "Database must be postgres");
     assert.equal(target.user, "postgres", "User must be postgres");
 
-    const normalizedDataDir = path.resolve(target.datadir).toLowerCase();
-    const normalizedTempDir = path.resolve(uniqueTempDir).toLowerCase();
-    assert.ok(
-      normalizedDataDir.includes(normalizedTempDir) || normalizedTempDir.includes(normalizedDataDir),
-      `Verified data directory (${target.datadir}) must match unique temporary directory (${uniqueTempDir})`
+    // Exact normalized path equality
+    const normalizedTargetDataDir = normalizePathForComparison(target.datadir);
+    const normalizedExpectedDataDir = normalizePathForComparison(uniqueTempDir);
+    assert.equal(
+      normalizedTargetDataDir,
+      normalizedExpectedDataDir,
+      `Target PostgreSQL data directory (${target.datadir}) must exactly equal isolated temporary directory (${uniqueTempDir})`
     );
-    console.log("[Setup] Target verification passed. Proceeding with schema sync.\n");
+    console.log("[Setup] Target verification passed (exact normalized path match). Proceeding with schema sync.\n");
 
     // 4. Push schema to isolated database without destructive --accept-data-loss flag
     console.log("[Setup] Syncing Prisma schema to isolated PostgreSQL instance...");
@@ -162,16 +171,39 @@ async function run() {
     });
     console.log("[Setup] Schema successfully synced to isolated PostgreSQL.\n");
 
-    db = new PrismaClient({ datasourceUrl: EXPECTED_LOCAL_URL });
+    const { db: appDb } = await import("@/lib/db");
+    db = appDb;
+
+    // Wrap db.$transaction to allow the Test 5 post-token-read synchronization seam
+    originalTransaction = db.$transaction.bind(db);
+    (db as any).$transaction = async function (action: any, ...args: any[]) {
+      if (typeof action === "function") {
+        return originalTransaction(async (tx: any) => {
+          const originalFindUnique = tx.passwordResetToken.findUnique.bind(tx.passwordResetToken);
+          tx.passwordResetToken.findUnique = async (...fArgs: any[]) => {
+            const tokenRecord = await originalFindUnique(...fArgs);
+            if (tokenRecord && postTokenReadHook) {
+              await postTokenReadHook();
+            }
+            return tokenRecord;
+          };
+          return action(tx);
+        }, ...args);
+      }
+      return originalTransaction(action, ...args);
+    };
 
     // Import route handler and test seam hook
     const authUtils = await import("@/lib/auth-utils");
     setPasswordUpdateFailureHook = authUtils.__setPasswordUpdateFailureHook;
     const resetRoute = await import("@/app/api/auth/reset-password/route");
-    resetPasswordHandler = resetRoute.POST;
+    const resetPasswordHandler = resetRoute.POST;
 
     const cleanDatabase = async () => {
-      setPasswordUpdateFailureHook(null);
+      postTokenReadHook = null;
+      if (setPasswordUpdateFailureHook) {
+        setPasswordUpdateFailureHook(null);
+      }
       await db!.passwordResetToken.deleteMany({});
       await db!.user.deleteMany({});
     };
@@ -327,9 +359,10 @@ async function run() {
     console.log("  -> Passed: Replayed token rejected; second password rejected.\n");
 
     // --------------------------------------------------------------------------
-    // TEST 5: Concurrent requests racing for the same token (with synchronization barrier)
+    // TEST 5: Concurrent requests racing for the same token with synchronization barrier
+    //         PROVES: Both transactions read the same valid reset token BEFORE either executes deleteMany
     // --------------------------------------------------------------------------
-    console.log("[Test 5] Concurrent requests racing for the same token (with synchronization barrier)...");
+    console.log("[Test 5] Concurrent requests racing for same token (proving token-read race seam)...");
     await cleanDatabase();
 
     const user5InitialHash = await bcrypt.hash("InitialPassword123!", 10);
@@ -351,37 +384,42 @@ async function run() {
       },
     });
 
-    // Synchronization barrier: ensure both concurrent requests arrive inside req.json()
-    // before either request is allowed to proceed into bcrypt and the database transaction.
-    let barrierArrived = 0;
+    // Synchronization barrier: pauses both transactions after each successfully reads the valid token
+    // via tx.passwordResetToken.findUnique, and before either transaction calls tx.passwordResetToken.deleteMany.
+    let tokenReadCount = 0;
     let releaseBarrier: () => void = () => {};
     const barrierGate = new Promise<void>((resolve) => {
       releaseBarrier = resolve;
     });
 
-    const makeBarrierRequest = (body: unknown, ip: string) => {
-      const req = makeResetRequest(body, ip);
-      const originalJson = req.json.bind(req);
-      req.json = async () => {
-        barrierArrived++;
-        if (barrierArrived === 2) {
-          releaseBarrier();
-        } else {
-          await barrierGate;
-        }
-        return originalJson();
-      };
-      return req;
+    postTokenReadHook = async () => {
+      tokenReadCount++;
+      if (tokenReadCount === 2) {
+        // Both transactions have now read the token! Release both simultaneously to race for deleteMany.
+        releaseBarrier();
+      } else {
+        await barrierGate;
+      }
     };
 
-    const reqA = makeBarrierRequest({ token: token5, password: "PasswordA123!" }, "192.168.10.101");
-    const reqB = makeBarrierRequest({ token: token5, password: "PasswordB123!" }, "192.168.10.102");
+    const reqA = makeResetRequest({ token: token5, password: "PasswordA123!" }, "192.168.10.101");
+    const reqB = makeResetRequest({ token: token5, password: "PasswordB123!" }, "192.168.10.102");
 
-    // Execute concurrently under barrier synchronization
+    // Execute concurrently under token-read barrier synchronization
     const [resA, resB] = await Promise.all([
       resetPasswordHandler(reqA),
       resetPasswordHandler(reqB),
     ]);
+
+    // Reset seam hook immediately
+    postTokenReadHook = null;
+
+    // Prove that both transactions reached the post-read point
+    assert.equal(
+      tokenReadCount,
+      2,
+      `Expected exactly 2 transactions to read the valid reset token before consumption, but saw ${tokenReadCount}`
+    );
 
     const statuses = [resA.status, resB.status].sort();
     assert.deepEqual(
@@ -405,7 +443,7 @@ async function run() {
 
     // User's password must match winner, NOT loser
     const userInDb5 = await db.user.findUnique({ where: { id: user5.id } });
-    assert.equal(userInDb5?.activeSessionId, null);
+    assert.equal(userInDb5?.activeSessionId, null, "Expected activeSessionId to be nulled");
     assert.ok(
       await bcrypt.compare(winnerPassword, userInDb5!.passwordHash!),
       `Expected winner password (${winnerPassword}) to be stored`
@@ -414,7 +452,7 @@ async function run() {
       !(await bcrypt.compare(loserPassword, userInDb5!.passwordHash!)),
       `Expected loser password (${loserPassword}) NOT to overwrite`
     );
-    console.log("  -> Passed: Exactly one request won the barrier-synchronized race; loser was cleanly rejected.\n");
+    console.log("  -> Passed: Both transactions confirmed reading the token; winner atomically consumed it; loser rejected.\n");
 
     // --------------------------------------------------------------------------
     // TEST 6: Password update failure rolls back token consumption
@@ -442,7 +480,7 @@ async function run() {
     });
 
     // Inject failure hook
-    setPasswordUpdateFailureHook(() => {
+    setPasswordUpdateFailureHook!(() => {
       throw new Error("SIMULATED_DB_DISRUPTION");
     });
 
@@ -463,7 +501,7 @@ async function run() {
     assert.equal(userInDb6a?.passwordHash, user6OriginalHash);
 
     // Clear failure hook and retry with the SAME token
-    setPasswordUpdateFailureHook(null);
+    setPasswordUpdateFailureHook!(null);
     const res6b = await resetPasswordHandler(
       makeResetRequest({ token: token6, password: "SuccessfulRetryPass1!" })
     );
@@ -551,15 +589,29 @@ async function run() {
     console.log("  -> Passed: Request body and password policy validations enforced.\n");
 
     console.log("================================================================================");
-    console.log("    ALL FIX 9.1 TESTS PASSED SUCCESSFULLY!                                      ");
+    console.log("    ALL FIX 9.2 TESTS PASSED SUCCESSFULLY!                                      ");
     console.log("================================================================================\n");
   } finally {
     console.log("[Cleanup] Shutting down isolated database and cleaning up ephemeral data...");
+    postTokenReadHook = null;
     if (setPasswordUpdateFailureHook) {
-      setPasswordUpdateFailureHook(null);
+      try {
+        setPasswordUpdateFailureHook(null);
+      } catch (err) {
+        console.warn("[Cleanup warning] setPasswordUpdateFailureHook reset:", err);
+      }
+    }
+    if (originalTransaction && db) {
+      try {
+        (db as any).$transaction = originalTransaction;
+      } catch {}
     }
     if (db) {
-      await db.$disconnect().catch(() => {});
+      try {
+        await db.$disconnect();
+      } catch (err) {
+        console.warn("[Cleanup warning] db disconnect:", err);
+      }
     }
     if (ep) {
       try {
@@ -571,7 +623,11 @@ async function run() {
         }
         console.log("[Cleanup] Isolated PostgreSQL instance stopped.");
       } catch (err) {
-        console.warn("[Cleanup] Warning while stopping PostgreSQL server:", err);
+        try {
+          if (ep.process && !ep.process.killed) {
+            ep.process.kill("SIGTERM");
+          }
+        } catch {}
       }
     }
     if (fs.existsSync(uniqueTempDir)) {
@@ -579,7 +635,7 @@ async function run() {
         fs.rmSync(uniqueTempDir, { recursive: true, force: true, maxRetries: 3 });
         console.log("[Cleanup] Temporary data directory deleted.");
       } catch (err) {
-        console.warn("[Cleanup] Warning while cleaning temporary data directory:", err);
+        console.warn("[Cleanup warning] temp dir removal:", err);
       }
     }
   }
