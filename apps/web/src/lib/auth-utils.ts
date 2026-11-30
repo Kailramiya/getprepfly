@@ -1,5 +1,6 @@
 import { getServerSession } from "next-auth";
 import { NextResponse } from "next/server";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { authOptions } from "./auth";
 
 export async function getSession() {
@@ -15,6 +16,7 @@ type SessionUser = {
 };
 
 let testUserOverride: SessionUser | null = null;
+const testUserStorage = new AsyncLocalStorage<SessionUser>();
 
 /**
  * Narrow test seam for integration tests to inject an authenticated caller.
@@ -25,9 +27,20 @@ export function __setTestUser(user: SessionUser | null) {
   testUserOverride = user;
 }
 
+/**
+ * Scoped async-local test seam to run concurrent operations as different users.
+ * Strictly disabled when NODE_ENV is production.
+ */
+export function runWithTestUser<T>(user: SessionUser, fn: () => Promise<T>): Promise<T> {
+  if (process.env.NODE_ENV === "production") return fn();
+  return testUserStorage.run(user, fn);
+}
+
 export async function getCurrentUser() {
-  if (process.env.NODE_ENV !== "production" && testUserOverride) {
-    return testUserOverride;
+  if (process.env.NODE_ENV !== "production") {
+    const scopedUser = testUserStorage.getStore();
+    if (scopedUser) return scopedUser;
+    if (testUserOverride) return testUserOverride;
   }
   const session = await getSession();
   if (!session?.user) return null;

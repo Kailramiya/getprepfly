@@ -1,7 +1,7 @@
 /**
  * apps/web/src/lib/centre-seat-concurrency.check.ts
  *
- * Real PostgreSQL Integration & Concurrency Test Suite for Fix 7, Fix 7.1 & Fix 7.2:
+ * Real PostgreSQL Integration & Concurrency Test Suite for Fix 7, Fix 7.1, Fix 7.2 & Fix 7.3:
  * Atomic Centre Student Seat Capacity Enforcement & Route-Level Integration Tests.
  *
  * Requirements Verified:
@@ -16,6 +16,13 @@
  * 9. Actual Route Handler: POST /api/centres/students/[userId]/renew: Active student renewal allowed at capacity without double-counting; expired student renewal blocked at capacity with 403.
  * 10. Actual Route Handler: POST /api/centres/invite-student: Direct linking blocked at capacity with 403; allowed when capacity is available.
  * 11. Actual Route Handler: POST /api/centres/students/import: Bulk import respects capacity limit under shared advisory lock.
+ * 12. Actual Route Handler: POST /api/auth/complete-profile: Valid email invitation attaches student, marks ACCEPTED, grants seat under advisory lock.
+ * 13. Actual Route Handler: POST /api/auth/complete-profile: Valid invite link attaches student, consumes link, grants seat under advisory lock.
+ * 14. Actual Route Handler: POST /api/auth/complete-profile: Email invitation rejected at capacity with 403; no seat or partial profile updates.
+ * 15. Actual Route Handler: POST /api/auth/complete-profile: Invite link rejected at capacity with 403; no seat or link consumption.
+ * 16. Actual Route Handler: POST /api/auth/complete-profile: Two concurrent requests for final seat serialized under advisory lock (1 wins 200, 1 fails 403).
+ * 17. Actual Route Handler: POST /api/auth/complete-profile: Expired email invitation does not attach student or grant seat.
+ * 18. Actual Route Handler: POST /api/auth/complete-profile: Expired or already-used invite link rejected with 400.
  */
 
 import assert from "node:assert/strict";
@@ -103,11 +110,12 @@ async function run() {
 
   // Import application routes and helpers
   const { POST: registerHandler } = await import("@/app/api/auth/register/route");
+  const { POST: completeProfileHandler } = await import("@/app/api/auth/complete-profile/route");
   const { POST: renewStudentSeatHandler } = await import("@/app/api/centres/students/[userId]/renew/route");
   const { POST: inviteStudentHandler } = await import("@/app/api/centres/invite-student/route");
   const { POST: importStudentsHandler } = await import("@/app/api/centres/students/import/route");
   const { grantCentreSeat, getCentreActiveSeats, withCentreSeatLock, __setRegistrationPreLockHook } = await import("@/lib/centre-access");
-  const { __setTestUser } = await import("@/lib/auth-utils");
+  const { __setTestUser, runWithTestUser } = await import("@/lib/auth-utils");
 
   const cleanDatabase = async () => {
     await db.centreStudentSeat.deleteMany({});
@@ -1037,8 +1045,467 @@ async function run() {
 
     console.log("  ✓ Actual import handler exercised: atomic capacity enforcement under advisory lock strictly upheld.\n");
 
+    // --------------------------------------------------------------------------
+    // Test 12: Actual Route Handler: POST /api/auth/complete-profile (Valid Email Invitation)
+    // --------------------------------------------------------------------------
+    console.log("--- Test 12: Complete Profile Route: Valid Email Invitation ---");
+    await cleanDatabase();
+
+    const centre12 = await db.centre.create({
+      data: { name: "Test Centre 12", slug: "test-centre-12", email: "admin12@centre.com" },
+    });
+    await db.centreSubscription.create({
+      data: {
+        centreId: centre12.id,
+        planName: "Growth",
+        maxStudents: 5,
+        monthlyPrice: 500000,
+        status: "ACTIVE",
+      },
+    });
+
+    const user12 = await db.user.create({
+      data: { name: "CP Student 12", email: "cp12@test.com", passwordHash: "h", role: "STUDENT" },
+    });
+    const invite12 = await db.centreInvitation.create({
+      data: {
+        centreId: centre12.id,
+        email: "cp12@test.com",
+        status: "PENDING",
+        expiresAt: new Date(Date.now() + 86400000),
+      },
+    });
+
+    __setTestUser({ id: user12.id, role: "STUDENT", email: user12.email, name: user12.name });
+
+    const req12 = new NextRequest("http://localhost:3000/api/auth/complete-profile", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ phone: "+919876543281" }),
+    });
+
+    const res12 = await completeProfileHandler(req12);
+    assert.equal(res12.status, 200, "Complete profile must return 200");
+    const body12 = await res12.json();
+    assert.equal(body12.success, true);
+
+    const user12Db = await db.user.findUnique({ where: { id: user12.id } });
+    assert.equal(user12Db?.centreId, centre12.id, "Student attached to centre");
+    assert.equal(user12Db?.phone, "+919876543281", "Phone recorded");
+
+    const seat12 = await db.centreStudentSeat.findUnique({
+      where: { centreId_userId: { centreId: centre12.id, userId: user12.id } },
+    });
+    assert.ok(seat12 != null && seat12.status === "ACTIVE", "Active seat granted");
+
+    const invite12Db = await db.centreInvitation.findUnique({ where: { id: invite12.id } });
+    assert.equal(invite12Db?.status, "ACCEPTED", "Email invitation marked ACCEPTED");
+
+    console.log("  ✓ Complete profile with email invitation: attached to centre, seat granted, invite accepted.\n");
+
+    // --------------------------------------------------------------------------
+    // Test 13: Actual Route Handler: POST /api/auth/complete-profile (Valid Invite Link)
+    // --------------------------------------------------------------------------
+    console.log("--- Test 13: Complete Profile Route: Valid Invite Link ---");
+    await cleanDatabase();
+
+    const centre13 = await db.centre.create({
+      data: { name: "Test Centre 13", slug: "test-centre-13", email: "admin13@centre.com" },
+    });
+    await db.centreSubscription.create({
+      data: {
+        centreId: centre13.id,
+        planName: "Growth",
+        maxStudents: 5,
+        monthlyPrice: 500000,
+        status: "ACTIVE",
+      },
+    });
+
+    const user13 = await db.user.create({
+      data: { name: "CP Student 13", email: "cp13@test.com", passwordHash: "h", role: "STUDENT" },
+    });
+    const link13 = await db.centreInviteLink.create({
+      data: {
+        centreId: centre13.id,
+        token: "token-cp-13",
+        expiresAt: new Date(Date.now() + 86400000),
+      },
+    });
+
+    __setTestUser({ id: user13.id, role: "STUDENT", email: user13.email, name: user13.name });
+
+    const req13 = new NextRequest("http://localhost:3000/api/auth/complete-profile", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ phone: "+919876543282", inviteToken: "token-cp-13" }),
+    });
+
+    const res13 = await completeProfileHandler(req13);
+    assert.equal(res13.status, 200, "Complete profile with invite link must return 200");
+
+    const user13Db = await db.user.findUnique({ where: { id: user13.id } });
+    assert.equal(user13Db?.centreId, centre13.id, "Student attached to centre via invite link");
+    assert.equal(user13Db?.phone, "+919876543282");
+
+    const seat13 = await db.centreStudentSeat.findUnique({
+      where: { centreId_userId: { centreId: centre13.id, userId: user13.id } },
+    });
+    assert.ok(seat13 != null && seat13.status === "ACTIVE", "Active seat granted via invite link");
+
+    const link13Db = await db.centreInviteLink.findUnique({ where: { id: link13.id } });
+    assert.ok(link13Db?.usedAt != null, "Link consumed");
+    assert.equal(link13Db?.usedById, user13.id, "Link consumed by user 13");
+
+    console.log("  ✓ Complete profile with invite link: attached to centre, seat granted, link consumed.\n");
+
+    // --------------------------------------------------------------------------
+    // Test 14: Actual Route Handler: POST /api/auth/complete-profile (Email Invitation at Capacity)
+    // --------------------------------------------------------------------------
+    console.log("--- Test 14: Complete Profile Route: Email Invitation at Capacity (403) ---");
+    await cleanDatabase();
+
+    const centre14 = await db.centre.create({
+      data: { name: "Test Centre 14", slug: "test-centre-14", email: "admin14@centre.com" },
+    });
+    await db.centreSubscription.create({
+      data: {
+        centreId: centre14.id,
+        planName: "Starter",
+        maxStudents: 1,
+        monthlyPrice: 300000,
+        status: "ACTIVE",
+      },
+    });
+
+    // 1 seat already used
+    const existing14 = await db.user.create({
+      data: { name: "Existing 14", email: "existing14@test.com", passwordHash: "h", role: "STUDENT", centreId: centre14.id },
+    });
+    await grantCentreSeat(centre14.id, existing14.id, db);
+
+    // Candidate user
+    const candidate14 = await db.user.create({
+      data: { name: "Candidate 14", email: "candidate14@test.com", passwordHash: "h", role: "STUDENT" },
+    });
+    const invite14 = await db.centreInvitation.create({
+      data: {
+        centreId: centre14.id,
+        email: "candidate14@test.com",
+        status: "PENDING",
+        expiresAt: new Date(Date.now() + 86400000),
+      },
+    });
+
+    __setTestUser({ id: candidate14.id, role: "STUDENT", email: candidate14.email, name: candidate14.name });
+
+    const req14 = new NextRequest("http://localhost:3000/api/auth/complete-profile", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ phone: "+919876543283" }),
+    });
+
+    const res14 = await completeProfileHandler(req14);
+    assert.equal(res14.status, 403, "Complete profile at capacity must return 403");
+    const body14 = await res14.json();
+    assert.equal(body14.success, false);
+    assert.ok(body14.error.includes("limit reached") || body14.error.includes("student limit"));
+
+    // Integrity: candidate NOT linked, phone NOT updated (tx rollback), invitation remains PENDING
+    const candidate14Db = await db.user.findUnique({ where: { id: candidate14.id } });
+    assert.equal(candidate14Db?.centreId, null, "Candidate centreId remains null");
+    assert.equal(candidate14Db?.phone, null, "Candidate phone rolled back");
+
+    const seats14 = await db.centreStudentSeat.findMany({ where: { centreId: centre14.id } });
+    assert.equal(seats14.length, 1, "Centre seats capped strictly at 1");
+
+    const invite14Db = await db.centreInvitation.findUnique({ where: { id: invite14.id } });
+    assert.equal(invite14Db?.status, "PENDING", "Invitation remains PENDING");
+
+    console.log("  ✓ Email invitation at full capacity rejected with 403; zero partial updates left behind.\n");
+
+    // --------------------------------------------------------------------------
+    // Test 15: Actual Route Handler: POST /api/auth/complete-profile (Invite Link at Capacity)
+    // --------------------------------------------------------------------------
+    console.log("--- Test 15: Complete Profile Route: Invite Link at Capacity (403) ---");
+    await cleanDatabase();
+
+    const centre15 = await db.centre.create({
+      data: { name: "Test Centre 15", slug: "test-centre-15", email: "admin15@centre.com" },
+    });
+    await db.centreSubscription.create({
+      data: {
+        centreId: centre15.id,
+        planName: "Starter",
+        maxStudents: 1,
+        monthlyPrice: 300000,
+        status: "ACTIVE",
+      },
+    });
+
+    // 1 seat already used
+    const existing15 = await db.user.create({
+      data: { name: "Existing 15", email: "existing15@test.com", passwordHash: "h", role: "STUDENT", centreId: centre15.id },
+    });
+    await grantCentreSeat(centre15.id, existing15.id, db);
+
+    const candidate15 = await db.user.create({
+      data: { name: "Candidate 15", email: "candidate15@test.com", passwordHash: "h", role: "STUDENT" },
+    });
+    const link15 = await db.centreInviteLink.create({
+      data: {
+        centreId: centre15.id,
+        token: "token-cp-15",
+        expiresAt: new Date(Date.now() + 86400000),
+      },
+    });
+
+    __setTestUser({ id: candidate15.id, role: "STUDENT", email: candidate15.email, name: candidate15.name });
+
+    const req15 = new NextRequest("http://localhost:3000/api/auth/complete-profile", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ phone: "+919876543284", inviteToken: "token-cp-15" }),
+    });
+
+    const res15 = await completeProfileHandler(req15);
+    assert.equal(res15.status, 403, "Complete profile with link at capacity must return 403");
+
+    // Integrity: candidate NOT linked, phone NOT updated, link NOT consumed
+    const candidate15Db = await db.user.findUnique({ where: { id: candidate15.id } });
+    assert.equal(candidate15Db?.centreId, null, "Candidate centreId remains null");
+    assert.equal(candidate15Db?.phone, null, "Candidate phone rolled back");
+
+    const link15Db = await db.centreInviteLink.findUnique({ where: { id: link15.id } });
+    assert.equal(link15Db?.usedAt, null, "Link remains unconsumed");
+
+    const seats15 = await db.centreStudentSeat.findMany({ where: { centreId: centre15.id } });
+    assert.equal(seats15.length, 1, "Centre seats capped strictly at 1");
+
+    console.log("  ✓ Invite link at full capacity rejected with 403; link remains unconsumed.\n");
+
+    // --------------------------------------------------------------------------
+    // Test 16: Actual Route Handler: POST /api/auth/complete-profile (Two Concurrent Requests for Final Seat)
+    // --------------------------------------------------------------------------
+    console.log("--- Test 16: Complete Profile Route: Two Concurrent Requests Competing for Final Seat ---");
+    await cleanDatabase();
+
+    const centre16 = await db.centre.create({
+      data: { name: "Test Centre 16", slug: "test-centre-16", email: "admin16@centre.com" },
+    });
+    // Exactly 1 seat capacity total
+    await db.centreSubscription.create({
+      data: {
+        centreId: centre16.id,
+        planName: "Starter",
+        maxStudents: 1,
+        monthlyPrice: 300000,
+        status: "ACTIVE",
+      },
+    });
+
+    // Student A (email invitation)
+    const user16A = await db.user.create({
+      data: { name: "Candidate 16A", email: "cand16a@test.com", passwordHash: "h", role: "STUDENT" },
+    });
+    await db.centreInvitation.create({
+      data: {
+        centreId: centre16.id,
+        email: "cand16a@test.com",
+        status: "PENDING",
+        expiresAt: new Date(Date.now() + 86400000),
+      },
+    });
+
+    // Student B (invite link)
+    const user16B = await db.user.create({
+      data: { name: "Candidate 16B", email: "cand16b@test.com", passwordHash: "h", role: "STUDENT" },
+    });
+    const link16B = await db.centreInviteLink.create({
+      data: {
+        centreId: centre16.id,
+        token: "token-cp-16b",
+        expiresAt: new Date(Date.now() + 86400000),
+      },
+    });
+
+    const req16A = new NextRequest("http://localhost:3000/api/auth/complete-profile", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ phone: "+919876543285" }),
+    });
+
+    const req16B = new NextRequest("http://localhost:3000/api/auth/complete-profile", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ phone: "+919876543286", inviteToken: "token-cp-16b" }),
+    });
+
+    // Fire concurrently using runWithTestUser for session isolation
+    const [res16A, res16B] = await Promise.all([
+      runWithTestUser({ id: user16A.id, role: "STUDENT", email: user16A.email, name: user16A.name }, () =>
+        completeProfileHandler(req16A)
+      ),
+      runWithTestUser({ id: user16B.id, role: "STUDENT", email: user16B.email, name: user16B.name }, () =>
+        completeProfileHandler(req16B)
+      ),
+    ]);
+
+    const statuses16 = [res16A.status, res16B.status].sort();
+    assert.deepEqual(statuses16, [200, 403], `Expected exactly 1 success (200) and 1 capacity rejection (403), got [${res16A.status}, ${res16B.status}]`);
+
+    // Verify DB integrity: strictly 1 active seat in centre
+    const seats16 = await db.centreStudentSeat.findMany({ where: { centreId: centre16.id } });
+    assert.equal(seats16.length, 1, "Exactly 1 seat granted under concurrent complete-profile competition");
+
+    // The winner is attached, the loser remains unattached
+    const user16ADb = await db.user.findUnique({ where: { id: user16A.id } });
+    const user16BDb = await db.user.findUnique({ where: { id: user16B.id } });
+
+    if (res16A.status === 200) {
+      assert.equal(user16ADb?.centreId, centre16.id, "Student A won the seat");
+      assert.equal(user16BDb?.centreId, null, "Student B remained unattached");
+      const linkAfter = await db.centreInviteLink.findUnique({ where: { id: link16B.id } });
+      assert.equal(linkAfter?.usedAt, null, "Loser link was not consumed");
+    } else {
+      assert.equal(user16BDb?.centreId, centre16.id, "Student B won the seat");
+      assert.equal(user16ADb?.centreId, null, "Student A remained unattached");
+      const inviteAfter = await db.centreInvitation.findFirst({ where: { email: user16A.email } });
+      assert.equal(inviteAfter?.status, "PENDING", "Loser invitation remained PENDING");
+    }
+
+    console.log("  ✓ Concurrent complete-profile race: exactly 1 winner (200), 1 rejected (403), capacity strictly 1/1.\n");
+
+    // --------------------------------------------------------------------------
+    // Test 17: Actual Route Handler: POST /api/auth/complete-profile (Expired Email Invitation)
+    // --------------------------------------------------------------------------
+    console.log("--- Test 17: Complete Profile Route: Expired Email Invitation ---");
+    await cleanDatabase();
+
+    const centre17 = await db.centre.create({
+      data: { name: "Test Centre 17", slug: "test-centre-17", email: "admin17@centre.com" },
+    });
+    await db.centreSubscription.create({
+      data: {
+        centreId: centre17.id,
+        planName: "Pro",
+        maxStudents: 10,
+        monthlyPrice: 500000,
+        status: "ACTIVE",
+      },
+    });
+
+    const user17 = await db.user.create({
+      data: { name: "CP Student 17", email: "cp17@test.com", passwordHash: "h", role: "STUDENT" },
+    });
+    // Invitation is expired
+    await db.centreInvitation.create({
+      data: {
+        centreId: centre17.id,
+        email: "cp17@test.com",
+        status: "PENDING",
+        expiresAt: new Date(Date.now() - 60000),
+      },
+    });
+
+    __setTestUser({ id: user17.id, role: "STUDENT", email: user17.email, name: user17.name });
+
+    const req17 = new NextRequest("http://localhost:3000/api/auth/complete-profile", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ phone: "+919876543287" }),
+    });
+
+    const res17 = await completeProfileHandler(req17);
+    // Uninvited student profile completion succeeds with 200, BUT centreId must NOT be attached, and NO seat granted
+    assert.equal(res17.status, 200);
+
+    const user17Db = await db.user.findUnique({ where: { id: user17.id } });
+    assert.equal(user17Db?.phone, "+919876543287", "Phone updated for regular student");
+    assert.equal(user17Db?.centreId, null, "Expired invitation must NOT attach student to centre");
+
+    const seats17 = await db.centreStudentSeat.findMany({ where: { centreId: centre17.id } });
+    assert.equal(seats17.length, 0, "No centre seat granted for expired invitation");
+
+    console.log("  ✓ Expired email invitation does not attach student or grant seat.\n");
+
+    // --------------------------------------------------------------------------
+    // Test 18: Actual Route Handler: POST /api/auth/complete-profile (Expired or Already-Used Invite Link)
+    // --------------------------------------------------------------------------
+    console.log("--- Test 18: Complete Profile Route: Expired or Already-Used Invite Link ---");
+    await cleanDatabase();
+
+    const centre18 = await db.centre.create({
+      data: { name: "Test Centre 18", slug: "test-centre-18", email: "admin18@centre.com" },
+    });
+    await db.centreSubscription.create({
+      data: {
+        centreId: centre18.id,
+        planName: "Pro",
+        maxStudents: 10,
+        monthlyPrice: 500000,
+        status: "ACTIVE",
+      },
+    });
+
+    const user18A = await db.user.create({
+      data: { name: "CP Student 18A", email: "cp18a@test.com", passwordHash: "h", role: "STUDENT" },
+    });
+    const user18B = await db.user.create({
+      data: { name: "CP Student 18B", email: "cp18b@test.com", passwordHash: "h", role: "STUDENT" },
+    });
+
+    // 18A: Expired invite link
+    await db.centreInviteLink.create({
+      data: {
+        centreId: centre18.id,
+        token: "token-expired-18",
+        expiresAt: new Date(Date.now() - 60000),
+      },
+    });
+
+    __setTestUser({ id: user18A.id, role: "STUDENT", email: user18A.email, name: user18A.name });
+    const req18A = new NextRequest("http://localhost:3000/api/auth/complete-profile", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ phone: "+919876543288", inviteToken: "token-expired-18" }),
+    });
+
+    const res18A = await completeProfileHandler(req18A);
+    assert.equal(res18A.status, 400, "Expired invite link must return 400");
+    const user18ADb = await db.user.findUnique({ where: { id: user18A.id } });
+    assert.equal(user18ADb?.centreId, null, "User 18A centreId remains null");
+
+    // 18B: Already-used invite link
+    await db.centreInviteLink.create({
+      data: {
+        centreId: centre18.id,
+        token: "token-used-18",
+        expiresAt: new Date(Date.now() + 86400000),
+        usedAt: new Date(Date.now() - 60000),
+        usedById: user18A.id,
+      },
+    });
+
+    __setTestUser({ id: user18B.id, role: "STUDENT", email: user18B.email, name: user18B.name });
+    const req18B = new NextRequest("http://localhost:3000/api/auth/complete-profile", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ phone: "+919876543289", inviteToken: "token-used-18" }),
+    });
+
+    const res18B = await completeProfileHandler(req18B);
+    assert.equal(res18B.status, 400, "Already-used invite link must return 400");
+    const user18BDb = await db.user.findUnique({ where: { id: user18B.id } });
+    assert.equal(user18BDb?.centreId, null, "User 18B centreId remains null");
+
+    const seats18 = await db.centreStudentSeat.findMany({ where: { centreId: centre18.id } });
+    assert.equal(seats18.length, 0, "Zero seats granted for invalid/expired links");
+
+    console.log("  ✓ Already-used or expired invite link rejected with 400; zero seats granted.\n");
+
     console.log("================================================================================");
-    console.log("      ALL FIX 7, FIX 7.1 & FIX 7.2 ROUTE-LEVEL INTEGRATION TESTS PASSED!        ");
+    console.log("  ALL FIX 7, FIX 7.1, FIX 7.2 & FIX 7.3 ROUTE-LEVEL INTEGRATION TESTS PASSED!   ");
     console.log("================================================================================\n");
     console.log("Summary of verified behaviors:");
     console.log("- Full production Next.js route handlers tested end-to-end with real PostgreSQL.");
@@ -1049,6 +1516,10 @@ async function run() {
     console.log("- POST /api/centres/students/[userId]/renew: Active renewal allowed at 2/2; expired renewal rejected (403).");
     console.log("- POST /api/centres/invite-student: Direct linking rejected at capacity (403); succeeds when slots available.");
     console.log("- POST /api/centres/students/import: Bulk import caps active seats at maxStudents without overbooking.");
+    console.log("- POST /api/auth/complete-profile: Email invitation and invite-link seat granting verified.");
+    console.log("- POST /api/auth/complete-profile: Rejection at capacity (403) with zero partial updates.");
+    console.log("- POST /api/auth/complete-profile: Two concurrent requests serialized under advisory lock (1 winner, 1 rejected).");
+    console.log("- POST /api/auth/complete-profile: Expired/used invitations and links safely rejected without granting seats.");
     console.log("- 100% real database transactions under pg_advisory_xact_lock(hashtext(centreId)).");
     console.log("- Strict fail-closed isolation on 127.0.0.1:54332; zero remote Neon exposure.");
   } finally {
