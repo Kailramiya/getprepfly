@@ -18,6 +18,22 @@ interface SendEmailOptions {
   html: string;
 }
 
+let sendEmailMock: ((opts: SendEmailOptions) => Promise<boolean>) | null = null;
+
+/**
+ * Narrow test seam to intercept transactional email dispatch during automated tests.
+ * Strictly disabled in production.
+ */
+export function __setSendEmailMock(mock: ((opts: SendEmailOptions) => Promise<boolean>) | null) {
+  if (process.env.NODE_ENV === "production") return;
+  sendEmailMock = mock;
+}
+
+export function __getSendEmailMock(): ((opts: SendEmailOptions) => Promise<boolean>) | null {
+  if (process.env.NODE_ENV === "production") return null;
+  return sendEmailMock;
+}
+
 /**
  * Send a transactional email.
  *
@@ -27,6 +43,10 @@ interface SendEmailOptions {
  * Returns false (and logs) if neither is configured or sending fails.
  */
 export async function sendEmail({ to, subject, html }: SendEmailOptions): Promise<boolean> {
+  if (process.env.NODE_ENV !== "production" && sendEmailMock) {
+    return sendEmailMock({ to, subject, html });
+  }
+
   const recipient = to || ADMIN_EMAIL;
 
   // 1. Resend (transactional HTTP API)

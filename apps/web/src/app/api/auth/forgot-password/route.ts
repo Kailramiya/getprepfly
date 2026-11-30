@@ -39,7 +39,7 @@ export async function POST(req: NextRequest) {
   if (process.env.NODE_ENV !== "production") {
     const preLockHook = __getPasswordResetPreLockHook();
     if (preLockHook) {
-      await preLockHook({ email: normalizedEmail });
+      await preLockHook({ email: normalizedEmail, token });
     }
   }
 
