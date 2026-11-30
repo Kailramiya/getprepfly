@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import bcrypt from "bcryptjs";
 import { z } from "zod";
 import { db } from "@/lib/db";
-import { grantCentreSeat, getCentreActiveSeats, withCentreSeatLock } from "@/lib/centre-access";
+import { grantCentreSeat, getCentreActiveSeats, withCentreSeatLock, __runRegistrationPreLockHook } from "@/lib/centre-access";
 import { enforceRateLimit, clientIp } from "@/lib/rate-limit";
 import { parseBody, passwordSchema, emailSchema } from "@/lib/validation";
 import { sendVerificationEmail } from "@/lib/email-verification";
@@ -148,6 +148,11 @@ export async function POST(req: NextRequest) {
         centreId = invitation.centreId;
         invitationId = invitation.id;
       }
+    }
+
+    // Deterministic test hook between initial lookup and transaction lock
+    if (process.env.NODE_ENV !== "production") {
+      await __runRegistrationPreLockHook({ invitationId, centreId, email: emailLower });
     }
 
     // Hash password

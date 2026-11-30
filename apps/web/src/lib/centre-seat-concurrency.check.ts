@@ -1,7 +1,7 @@
 /**
  * apps/web/src/lib/centre-seat-concurrency.check.ts
  *
- * Real PostgreSQL Integration & Concurrency Test Suite for Fix 7 & Fix 7.1:
+ * Real PostgreSQL Integration & Concurrency Test Suite for Fix 7, Fix 7.1 & Fix 7.2:
  * Atomic Centre Student Seat Capacity Enforcement & Route-Level Integration Tests.
  *
  * Requirements Verified:
@@ -106,7 +106,7 @@ async function run() {
   const { POST: renewStudentSeatHandler } = await import("@/app/api/centres/students/[userId]/renew/route");
   const { POST: inviteStudentHandler } = await import("@/app/api/centres/invite-student/route");
   const { POST: importStudentsHandler } = await import("@/app/api/centres/students/import/route");
-  const { grantCentreSeat, getCentreActiveSeats, withCentreSeatLock } = await import("@/lib/centre-access");
+  const { grantCentreSeat, getCentreActiveSeats, withCentreSeatLock, __setRegistrationPreLockHook } = await import("@/lib/centre-access");
   const { __setTestUser } = await import("@/lib/auth-utils");
 
   const cleanDatabase = async () => {
@@ -118,6 +118,7 @@ async function run() {
     await db.user.deleteMany({});
     await db.centre.deleteMany({});
     __setTestUser(null);
+    __setRegistrationPreLockHook(null);
   };
 
   try {
@@ -648,9 +649,9 @@ async function run() {
     console.log("  ✓ Same-invitation race verified: exactly 1 claimed (201) and competitor rejected (409).\n");
 
     // --------------------------------------------------------------------------
-    // Test 7: Email Invitation Expired Prior to Transaction Validation
+    // Test 7: Email Invitation Expired Prior to Registration (Pre-Lookup Rejection)
     // --------------------------------------------------------------------------
-    console.log("--- Test 7: Email Invitation Expired Prior to Transaction Validation ---");
+    console.log("--- Test 7: Email Invitation Expired Prior to Registration (Pre-Lookup Rejection) ---");
     await cleanDatabase();
 
     const centre7 = await db.centre.create({
@@ -708,19 +709,127 @@ async function run() {
     console.log("  ✓ Expired invitation safely rejected from joining centre; zero centre seats granted.\n");
 
     // --------------------------------------------------------------------------
-    // Test 8: Actual Route Handler: POST /api/centres/students/[userId]/renew
+    // Test 8: Email Invitation Expiring Between Lookup and Transaction Validation (Post-Lookup Expiry Race)
     // --------------------------------------------------------------------------
-    console.log("--- Test 8: Actual Route Handler: POST /api/centres/students/[userId]/renew ---");
+    console.log("--- Test 8: Email Invitation Expiring Between Lookup and Transaction Validation (Post-Lookup Expiry Race) ---");
     await cleanDatabase();
 
     const centre8 = await db.centre.create({
       data: { name: "Test Centre 8", slug: "test-centre-8", email: "admin8@centre.com" },
     });
 
-    // maxStudents = 2
     await db.centreSubscription.create({
       data: {
         centreId: centre8.id,
+        planName: "Pro",
+        maxStudents: 5,
+        monthlyPrice: 500000,
+        status: "ACTIVE",
+      },
+    });
+
+    // Create an initially VALID pending email invitation (expires in 1 hour)
+    const validInvite = await db.centreInvitation.create({
+      data: {
+        centreId: centre8.id,
+        email: "race_expiry@test.com",
+        status: "PENDING",
+        expiresAt: new Date(Date.now() + 3600 * 1000),
+      },
+    });
+
+    // Also create a control invitation for another email to ensure no other records are modified
+    const controlInvite = await db.centreInvitation.create({
+      data: {
+        centreId: centre8.id,
+        email: "control_user@test.com",
+        status: "PENDING",
+        expiresAt: new Date(Date.now() + 86400 * 1000),
+      },
+    });
+
+    // Configure test seam: when register pauses after lookup, mutate the invitation's expiresAt to the past
+    let hookExecuted = false;
+    __setRegistrationPreLockHook(async ({ invitationId, centreId, email }) => {
+      if (email === "race_expiry@test.com") {
+        hookExecuted = true;
+        assert.equal(invitationId, validInvite.id, "Hook must receive the selected invitation ID");
+        assert.equal(centreId, centre8.id, "Hook must receive the resolved centre ID");
+
+        // Simulate expiry in the database before transaction begins
+        await db.centreInvitation.update({
+          where: { id: validInvite.id },
+          data: { expiresAt: new Date(Date.now() - 60000) }, // expired 1 minute ago
+        });
+      }
+    });
+
+    try {
+      const reqRace = new NextRequest("http://localhost:3000/api/auth/register", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: "Race Expiry Candidate",
+          email: "race_expiry@test.com",
+          password: "Password123!",
+          phone: "+919876543275",
+        }),
+      });
+
+      const resRace = await registerHandler(reqRace);
+
+      // Verify the transaction-level revalidation detects the expired invitation and returns HTTP 409
+      assert.equal(hookExecuted, true, "Registration pre-lock hook must have executed");
+      assert.equal(resRace.status, 409, `Expected HTTP 409 conflict, got ${resRace.status}`);
+
+      const bodyRace = await resRace.json();
+      assert.equal(bodyRace.success, false);
+      assert.ok(
+        bodyRace.error.includes("no longer valid") || bodyRace.error.includes("already been claimed"),
+        `Expected conflict error message, got: ${bodyRace.error}`
+      );
+
+      // Verify DB assertions:
+      // - No user account was created.
+      const userInDb = await db.user.findUnique({ where: { email: "race_expiry@test.com" } });
+      assert.equal(userInDb, null, "No user account must be created when invitation expires during registration race");
+
+      // - No centre seat was created.
+      const centreSeats = await db.centreStudentSeat.findMany({ where: { centreId: centre8.id } });
+      assert.equal(centreSeats.length, 0, "No centre seat must be created");
+
+      // - The invitation remains PENDING.
+      const refreshedInvite = await db.centreInvitation.findUnique({ where: { id: validInvite.id } });
+      assert.equal(refreshedInvite?.status, "PENDING", "Invitation status must remain PENDING");
+      assert.ok(refreshedInvite!.expiresAt < new Date(), "Invitation expiresAt remains in the past");
+
+      // - No other invitation or seat records were modified.
+      const refreshedControl = await db.centreInvitation.findUnique({ where: { id: controlInvite.id } });
+      assert.equal(refreshedControl?.status, "PENDING", "Control invitation must be untouched");
+      assert.ok(refreshedControl!.expiresAt > new Date(), "Control invitation expiresAt must be untouched");
+
+      const totalUsers = await db.user.count();
+      assert.equal(totalUsers, 0, "Total user count in database must be 0");
+
+      console.log("  ✓ Post-lookup expiry race verified: transaction-level check detects expiry, aborts with 409, and leaves zero DB pollution.\n");
+    } finally {
+      __setRegistrationPreLockHook(null);
+    }
+
+    // --------------------------------------------------------------------------
+    // Test 9: Actual Route Handler: POST /api/centres/students/[userId]/renew
+    // --------------------------------------------------------------------------
+    console.log("--- Test 9: Actual Route Handler: POST /api/centres/students/[userId]/renew ---");
+    await cleanDatabase();
+
+    const centre9 = await db.centre.create({
+      data: { name: "Test Centre 9", slug: "test-centre-9", email: "admin9@centre.com" },
+    });
+
+    // maxStudents = 2
+    await db.centreSubscription.create({
+      data: {
+        centreId: centre9.id,
         planName: "Starter",
         maxStudents: 2,
         monthlyPrice: 300000,
@@ -729,59 +838,59 @@ async function run() {
     });
 
     // Centre Admin user
-    const admin8 = await db.user.create({
-      data: { name: "Admin 8", email: "admin8@test.com", passwordHash: "h", role: "CENTRE_ADMIN", centreId: centre8.id },
+    const admin9 = await db.user.create({
+      data: { name: "Admin 9", email: "admin9@test.com", passwordHash: "h", role: "CENTRE_ADMIN", centreId: centre9.id },
     });
 
     // Seed 2 active students in centre (at capacity 2/2)
-    const stu8A = await db.user.create({
-      data: { name: "Student 8A", email: "stu8a@test.com", passwordHash: "h", role: "STUDENT", centreId: centre8.id },
+    const stu9A = await db.user.create({
+      data: { name: "Student 9A", email: "stu9a@test.com", passwordHash: "h", role: "STUDENT", centreId: centre9.id },
     });
-    const stu8B = await db.user.create({
-      data: { name: "Student 8B", email: "stu8b@test.com", passwordHash: "h", role: "STUDENT", centreId: centre8.id },
+    const stu9B = await db.user.create({
+      data: { name: "Student 9B", email: "stu9b@test.com", passwordHash: "h", role: "STUDENT", centreId: centre9.id },
     });
 
-    await grantCentreSeat(centre8.id, stu8A.id, db);
-    await grantCentreSeat(centre8.id, stu8B.id, db);
+    await grantCentreSeat(centre9.id, stu9A.id, db);
+    await grantCentreSeat(centre9.id, stu9B.id, db);
 
-    const initialSeats8 = await getCentreActiveSeats(centre8.id, db);
-    assert.equal(initialSeats8, 2, "Centre 8 is at full capacity 2/2");
+    const initialSeats9 = await getCentreActiveSeats(centre9.id, db);
+    assert.equal(initialSeats9, 2, "Centre 9 is at full capacity 2/2");
 
-    // Set test auth session as Admin 8
-    __setTestUser({ id: admin8.id, role: "CENTRE_ADMIN", centreId: centre8.id, name: admin8.name });
+    // Set test auth session as Admin 9
+    __setTestUser({ id: admin9.id, role: "CENTRE_ADMIN", centreId: centre9.id, name: admin9.name });
 
-    // 8A. Renewing stu8A (already ACTIVE) via actual renew route handler must SUCCEED
-    const reqRenewActive = new NextRequest(`http://localhost:3000/api/centres/students/${stu8A.id}/renew`, {
+    // 9A. Renewing stu9A (already ACTIVE) via actual renew route handler must SUCCEED
+    const reqRenewActive = new NextRequest(`http://localhost:3000/api/centres/students/${stu9A.id}/renew`, {
       method: "POST",
     });
 
-    const resRenewActive = await renewStudentSeatHandler(reqRenewActive, { params: { userId: stu8A.id } });
+    const resRenewActive = await renewStudentSeatHandler(reqRenewActive, { params: { userId: stu9A.id } });
     assert.equal(resRenewActive.status, 200, "Renewing already-active student at capacity must return 200");
     const renewBody = await resRenewActive.json();
     assert.equal(renewBody.success, true);
 
     // Verify DB state: Active seat count must remain exactly 2/2 (no double-counting)
-    const postRenewSeats = await getCentreActiveSeats(centre8.id, db);
+    const postRenewSeats = await getCentreActiveSeats(centre9.id, db);
     assert.equal(postRenewSeats, 2, "Active seats must remain exactly 2/2");
 
-    // 8B. Renewing an EXPIRED student when at 2/2 capacity via route handler must be REJECTED (403)
-    const expiredStu8 = await db.user.create({
-      data: { name: "Expired 8", email: "expired8@test.com", passwordHash: "h", role: "STUDENT", centreId: centre8.id },
+    // 9B. Renewing an EXPIRED student when at 2/2 capacity via route handler must be REJECTED (403)
+    const expiredStu9 = await db.user.create({
+      data: { name: "Expired 9", email: "expired9@test.com", passwordHash: "h", role: "STUDENT", centreId: centre9.id },
     });
     await db.centreStudentSeat.create({
       data: {
-        centreId: centre8.id,
-        userId: expiredStu8.id,
+        centreId: centre9.id,
+        userId: expiredStu9.id,
         status: "EXPIRED",
         endDate: new Date(Date.now() - 86400000), // yesterday
       },
     });
 
-    const reqRenewExpired = new NextRequest(`http://localhost:3000/api/centres/students/${expiredStu8.id}/renew`, {
+    const reqRenewExpired = new NextRequest(`http://localhost:3000/api/centres/students/${expiredStu9.id}/renew`, {
       method: "POST",
     });
 
-    const resRenewExpired = await renewStudentSeatHandler(reqRenewExpired, { params: { userId: expiredStu8.id } });
+    const resRenewExpired = await renewStudentSeatHandler(reqRenewExpired, { params: { userId: expiredStu9.id } });
     assert.equal(resRenewExpired.status, 403, "Renewing expired student when at full capacity must return 403");
     const expiredRenewBody = await resRenewExpired.json();
     assert.equal(expiredRenewBody.success, false);
@@ -789,26 +898,26 @@ async function run() {
 
     // Verify DB: expired student's seat must remain EXPIRED
     const expiredSeatInDb = await db.centreStudentSeat.findUnique({
-      where: { centreId_userId: { centreId: centre8.id, userId: expiredStu8.id } },
+      where: { centreId_userId: { centreId: centre9.id, userId: expiredStu9.id } },
     });
     assert.equal(expiredSeatInDb?.status, "EXPIRED", "Expired seat must NOT be reactivated");
 
     console.log("  ✓ Actual renew route handler exercised with real DB checks (active allowed, expired blocked at capacity).\n");
 
     // --------------------------------------------------------------------------
-    // Test 9: Actual Route Handler: POST /api/centres/invite-student
+    // Test 10: Actual Route Handler: POST /api/centres/invite-student
     // --------------------------------------------------------------------------
-    console.log("--- Test 9: Actual Route Handler: POST /api/centres/invite-student ---");
-    // Centre 8 is still at capacity 2/2
-    const unlinkedUser9 = await db.user.create({
-      data: { name: "Unlinked 9", email: "unlinked9@test.com", passwordHash: "h", role: "STUDENT" },
+    console.log("--- Test 10: Actual Route Handler: POST /api/centres/invite-student ---");
+    // Centre 9 is still at capacity 2/2
+    const unlinkedUser10 = await db.user.create({
+      data: { name: "Unlinked 10", email: "unlinked10@test.com", passwordHash: "h", role: "STUDENT" },
     });
 
-    // 9A. Direct linking existing user when at 2/2 capacity must return 403
+    // 10A. Direct linking existing user when at 2/2 capacity must return 403
     const reqInviteAtCap = new NextRequest("http://localhost:3000/api/centres/invite-student", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ email: "unlinked9@test.com" }),
+      body: JSON.stringify({ email: "unlinked10@test.com" }),
     });
 
     const resInviteAtCap = await inviteStudentHandler(reqInviteAtCap);
@@ -818,13 +927,13 @@ async function run() {
     assert.ok(inviteAtCapBody.error.includes("Seat limit reached"));
 
     // Verify DB: user must remain unlinked
-    const userUnlinkedAfter = await db.user.findUnique({ where: { id: unlinkedUser9.id } });
+    const userUnlinkedAfter = await db.user.findUnique({ where: { id: unlinkedUser10.id } });
     assert.equal(userUnlinkedAfter?.centreId, null, "User must remain unlinked when capacity is full");
 
-    // 9B. Increase capacity to 5 and retry direct linking
+    // 10B. Increase capacity to 5 and retry direct linking
     await db.centreSubscription.create({
       data: {
-        centreId: centre8.id,
+        centreId: centre9.id,
         planName: "Growth",
         maxStudents: 5,
         monthlyPrice: 500000,
@@ -835,7 +944,7 @@ async function run() {
     const reqInviteAvail = new NextRequest("http://localhost:3000/api/centres/invite-student", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ email: "unlinked9@test.com" }),
+      body: JSON.stringify({ email: "unlinked10@test.com" }),
     });
 
     const resInviteAvail = await inviteStudentHandler(reqInviteAvail);
@@ -845,30 +954,30 @@ async function run() {
     assert.equal(inviteAvailBody.data.status, "linked");
 
     // Verify DB: user is now linked and active seat is created
-    const userLinkedAfter = await db.user.findUnique({ where: { id: unlinkedUser9.id } });
-    assert.equal(userLinkedAfter?.centreId, centre8.id, "User must be linked to centre");
+    const userLinkedAfter = await db.user.findUnique({ where: { id: unlinkedUser10.id } });
+    assert.equal(userLinkedAfter?.centreId, centre9.id, "User must be linked to centre");
 
     const seatLinkedAfter = await db.centreStudentSeat.findUnique({
-      where: { centreId_userId: { centreId: centre8.id, userId: unlinkedUser9.id } },
+      where: { centreId_userId: { centreId: centre9.id, userId: unlinkedUser10.id } },
     });
     assert.ok(seatLinkedAfter != null && seatLinkedAfter.status === "ACTIVE", "Active seat must be granted");
 
     console.log("  ✓ Actual invite-student handler exercised: blocked at capacity (403), succeeds with capacity (200).\n");
 
     // --------------------------------------------------------------------------
-    // Test 10: Actual Route Handler: POST /api/centres/students/import
+    // Test 11: Actual Route Handler: POST /api/centres/students/import
     // --------------------------------------------------------------------------
-    console.log("--- Test 10: Actual Route Handler: POST /api/centres/students/import ---");
+    console.log("--- Test 11: Actual Route Handler: POST /api/centres/students/import ---");
     await cleanDatabase();
 
-    const centre10 = await db.centre.create({
-      data: { name: "Test Centre 10", slug: "test-centre-10", email: "admin10@centre.com" },
+    const centre11 = await db.centre.create({
+      data: { name: "Test Centre 11", slug: "test-centre-11", email: "admin11@centre.com" },
     });
 
     // maxStudents = 2
     await db.centreSubscription.create({
       data: {
-        centreId: centre10.id,
+        centreId: centre11.id,
         planName: "Starter",
         maxStudents: 2,
         monthlyPrice: 300000,
@@ -876,16 +985,16 @@ async function run() {
       },
     });
 
-    const admin10 = await db.user.create({
-      data: { name: "Admin 10", email: "admin10@test.com", passwordHash: "h", role: "CENTRE_ADMIN", centreId: centre10.id },
+    const admin11 = await db.user.create({
+      data: { name: "Admin 11", email: "admin11@test.com", passwordHash: "h", role: "CENTRE_ADMIN", centreId: centre11.id },
     });
-    __setTestUser({ id: admin10.id, role: "CENTRE_ADMIN", centreId: centre10.id, name: admin10.name });
+    __setTestUser({ id: admin11.id, role: "CENTRE_ADMIN", centreId: centre11.id, name: admin11.name });
 
     // Seed 1 existing student (1/2 seats used, 1 remaining)
-    const stu10A = await db.user.create({
-      data: { name: "Existing 10A", email: "stu10a@test.com", passwordHash: "h", role: "STUDENT", centreId: centre10.id },
+    const stu11A = await db.user.create({
+      data: { name: "Existing 11A", email: "stu11a@test.com", passwordHash: "h", role: "STUDENT", centreId: centre11.id },
     });
-    await grantCentreSeat(centre10.id, stu10A.id, db);
+    await grantCentreSeat(centre11.id, stu11A.id, db);
 
     // Existing user outside centre to be linked
     const stuToLink = await db.user.create({
@@ -917,11 +1026,11 @@ async function run() {
     assert.equal(importBody.data.skipped, 1, "Second student skipped due to seat limit");
 
     // Verify DB integrity: exactly 2 active seats
-    const finalSeats10 = await getCentreActiveSeats(centre10.id, db);
-    assert.equal(finalSeats10, 2, "Active seats capped strictly at maxStudents (2)");
+    const finalSeats11 = await getCentreActiveSeats(centre11.id, db);
+    assert.equal(finalSeats11, 2, "Active seats capped strictly at maxStudents (2)");
 
     const linkedUserInDb = await db.user.findUnique({ where: { id: stuToLink.id } });
-    assert.equal(linkedUserInDb?.centreId, centre10.id, "First candidate linked");
+    assert.equal(linkedUserInDb?.centreId, centre11.id, "First candidate linked");
 
     const skippedUserInDb = await db.user.findUnique({ where: { id: stuOver.id } });
     assert.equal(skippedUserInDb?.centreId, null, "Second candidate remains unlinked");
@@ -929,12 +1038,14 @@ async function run() {
     console.log("  ✓ Actual import handler exercised: atomic capacity enforcement under advisory lock strictly upheld.\n");
 
     console.log("================================================================================");
-    console.log("        ALL FIX 7 & FIX 7.1 ROUTE-LEVEL INTEGRATION TESTS PASSED!               ");
+    console.log("      ALL FIX 7, FIX 7.1 & FIX 7.2 ROUTE-LEVEL INTEGRATION TESTS PASSED!        ");
     console.log("================================================================================\n");
     console.log("Summary of verified behaviors:");
     console.log("- Full production Next.js route handlers tested end-to-end with real PostgreSQL.");
     console.log("- POST /api/auth/register: Invite link concurrency, email invitation race, and full capacity verified.");
-    console.log("- POST /api/auth/register: Same-invitation race (409) and expired invitation (409/rejection) verified.");
+    console.log("- POST /api/auth/register: Same-invitation race (409) verified.");
+    console.log("- POST /api/auth/register: Pre-lookup expired invitation falls back safely to regular account with 0 seats.");
+    console.log("- POST /api/auth/register: Post-lookup invitation expiry race caught by transaction revalidation (409 conflict, 0 users, 0 seats, invitation remains PENDING).");
     console.log("- POST /api/centres/students/[userId]/renew: Active renewal allowed at 2/2; expired renewal rejected (403).");
     console.log("- POST /api/centres/invite-student: Direct linking rejected at capacity (403); succeeds when slots available.");
     console.log("- POST /api/centres/students/import: Bulk import caps active seats at maxStudents without overbooking.");

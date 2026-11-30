@@ -56,3 +56,32 @@ export async function withCentreSeatLock<T>(
     { maxWait: 10000, timeout: 15000 }
   );
 }
+
+export type RegistrationPreLockHook = (details: {
+  invitationId?: string;
+  centreId?: string;
+  email: string;
+}) => Promise<void> | void;
+
+let registrationPreLockHook: RegistrationPreLockHook | null = null;
+
+/**
+ * Narrow test seam for integration tests to hook into registration
+ * between initial invitation lookup and transaction-level revalidation.
+ * Strictly disabled in production.
+ */
+export function __setRegistrationPreLockHook(hook: RegistrationPreLockHook | null) {
+  if (process.env.NODE_ENV === "production") return;
+  registrationPreLockHook = hook;
+}
+
+export async function __runRegistrationPreLockHook(details: {
+  invitationId?: string;
+  centreId?: string;
+  email: string;
+}) {
+  if (process.env.NODE_ENV !== "production" && registrationPreLockHook) {
+    await registrationPreLockHook(details);
+  }
+}
+
