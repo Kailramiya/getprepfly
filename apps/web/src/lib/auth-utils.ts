@@ -34,6 +34,22 @@ export function __getPasswordUpdateFailureHook(): (() => void) | null {
   return passwordUpdateFailureHook;
 }
 
+let userVerificationFailureHook: (() => void) | null = null;
+
+/**
+ * Narrow test seam for integration tests to inject an intentional failure during email verification.
+ * Strictly disabled when NODE_ENV is production.
+ */
+export function __setUserVerificationFailureHook(hook: (() => void) | null) {
+  if (process.env.NODE_ENV === "production") return;
+  userVerificationFailureHook = hook;
+}
+
+export function __getUserVerificationFailureHook(): (() => void) | null {
+  if (process.env.NODE_ENV === "production") return null;
+  return userVerificationFailureHook;
+}
+
 /**
  * Narrow test seam for integration tests to inject an authenticated caller.
  * Strictly disabled when NODE_ENV is production.
