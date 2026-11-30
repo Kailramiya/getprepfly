@@ -1,6 +1,9 @@
+import { Prisma } from "@prisma/client";
 import { db } from "./db";
 import { DEFAULT_PRICES } from "./pricing-defaults";
 import { istDayStart } from "./utils";
+
+export type DbClient = typeof db | Prisma.TransactionClient;
 
 export type PTESection = "SPEAKING" | "WRITING" | "READING" | "LISTENING";
 
@@ -425,6 +428,32 @@ export async function reserveFreeAiScoringSlot(
   });
 }
 
+let entitlementFailureHook: ((userId: string, section: PTESection | null, paymentId: string) => void) | null = null;
+let postPaymentCreateHook: ((tx: any, couponCode: string) => Promise<void> | void) | null = null;
+
+/**
+ * Narrow test seam for integration tests to simulate entitlement failure.
+ * Strictly disabled in production.
+ */
+export function __setEntitlementFailureHook(hook: ((userId: string, section: PTESection | null, paymentId: string) => void) | null) {
+  if (process.env.NODE_ENV === "production") return;
+  entitlementFailureHook = hook;
+}
+
+/**
+ * Narrow test seam for integration tests to verify atomic rollback after payment creation.
+ * Strictly disabled in production.
+ */
+export function __setPostPaymentCreateHook(hook: ((tx: any, couponCode: string) => Promise<void> | void) | null) {
+  if (process.env.NODE_ENV === "production") return;
+  postPaymentCreateHook = hook;
+}
+
+export function __getPostPaymentCreateHook() {
+  if (process.env.NODE_ENV === "production") return null;
+  return postPaymentCreateHook;
+}
+
 /**
  * Grant module access after successful payment.
  * Creates or extends existing ModuleAccess by given days, while creating an immutable
@@ -438,6 +467,10 @@ export async function grantModuleAccess(
   days: number = 30,
   txClient?: any
 ): Promise<void> {
+  if (process.env.NODE_ENV !== "production" && entitlementFailureHook) {
+    entitlementFailureHook(userId, section, paymentId);
+  }
+
   const executeWithTx = async (tx: any) => {
     const now = new Date();
     const expiresAt = new Date(now);
