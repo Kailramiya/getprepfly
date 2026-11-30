@@ -1,6 +1,6 @@
 import crypto from "crypto";
 import { db } from "@/lib/db";
-import { isCentrePlanKey, MODULE_PRICING, CENTRE_PLANS } from "@/lib/access";
+import { isCentrePlanKey, MODULE_PRICING, CENTRE_PLANS, fulfillPayment } from "@/lib/access";
 
 export interface RazorpayPaymentEntity {
   id: string;
@@ -682,4 +682,199 @@ export async function validateWebhookPayment(params: {
       orderEntity,
     };
   }
+}
+
+/**
+ * Record a payment failure event from Razorpay (webhook payment.failed).
+ * Reusable across the webhook route handler and integration tests.
+ *
+ * Safeguards:
+ * 1. Checks that order_id is present.
+ * 2. Fetches payment record from DB.
+ * 3. CRITICAL: Never downgrades an already SUCCESS payment.
+ * 4. If payment is already associated with a different payment ID (e.g. another attempt was captured), ignores the failure.
+ * 5. Uses atomic conditional update (`updateMany` where `status: "PENDING"`) to prevent race conditions.
+ *
+ * Supports passing an optional dbClient (e.g. specific transaction or connection).
+ */
+export async function recordPaymentFailure(
+  paymentEntity: { id?: string; order_id?: string },
+  dbClient: any = db
+): Promise<{ status: string; updated: boolean }> {
+  if (!paymentEntity?.order_id) {
+    return { status: "ignored: no order id", updated: false };
+  }
+
+  const payment = await dbClient.payment.findUnique({
+    where: { razorpayOrderId: paymentEntity.order_id },
+  });
+
+  if (!payment) {
+    return { status: "ignored: order not found", updated: false };
+  }
+
+  // CRITICAL: An older failure event must NEVER overwrite an already captured/successful payment.
+  if (payment.status === "SUCCESS") {
+    return { status: "ignored: payment already successful", updated: false };
+  }
+
+  // If local payment was already associated with a different successful payment ID, ignore failure
+  if (payment.razorpayPaymentId && payment.razorpayPaymentId !== paymentEntity.id) {
+    return { status: "ignored: different attempt", updated: false };
+  }
+
+  // Only update if currently PENDING (atomic conditional update)
+  const result = await dbClient.payment.updateMany({
+    where: { id: payment.id, status: "PENDING" },
+    data: { status: "FAILED" },
+  });
+
+  if (result.count === 0) {
+    return { status: "ignored: payment already successful or not pending", updated: false };
+  }
+
+  return { status: "recorded failure", updated: true };
+}
+
+export interface ExecutePaymentVerificationParams {
+  razorpayOrderId: string;
+  razorpayPaymentId: string;
+  razorpaySignature: string;
+  authenticatedUser: {
+    id: string;
+    role: string;
+    centreId: string | null;
+  };
+  keyId: string;
+  keySecret: string;
+  dbClient?: any;
+}
+
+export interface ExecutionVerificationResult {
+  success: boolean;
+  statusCode: number;
+  error?: string;
+  message?: string;
+  data?: any;
+}
+
+/**
+ * Execute full verification and fulfillment of a payment.
+ * Shared production service called by both /api/payments/verify route and integration tests.
+ */
+export async function executePaymentVerification({
+  razorpayOrderId,
+  razorpayPaymentId,
+  razorpaySignature,
+  authenticatedUser,
+  keyId,
+  keySecret,
+  dbClient = db,
+}: ExecutePaymentVerificationParams): Promise<ExecutionVerificationResult> {
+  const payment = await dbClient.payment.findUnique({
+    where: { razorpayOrderId },
+    include: {
+      user: { select: { centreId: true } },
+      centreSubscription: { select: { centreId: true } },
+    },
+  });
+
+  if (!payment) {
+    return { success: false, error: "Payment record not found", statusCode: 404 };
+  }
+
+  // Idempotency: an already SUCCESS payment is never downgraded or re-verified.
+  if (payment.status === "SUCCESS") {
+    const isCentre = isCentrePlanKey(payment.planType);
+    if (isCentre) {
+      const intendedCentreId = payment.centreSubscription?.centreId || payment.user?.centreId;
+      if (authenticatedUser.role === "CENTRE_ADMIN") {
+        if (!intendedCentreId || authenticatedUser.centreId !== intendedCentreId) {
+          return { success: false, error: "You are not authorized for this centre's payment", statusCode: 403 };
+        }
+      } else if (authenticatedUser.role !== "SUPER_ADMIN") {
+        return { success: false, error: "Only centre administrators can access centre payments", statusCode: 403 };
+      }
+    } else {
+      if (authenticatedUser.role !== "SUPER_ADMIN" && payment.userId !== authenticatedUser.id) {
+        return { success: false, error: "You are not authorized to access this payment", statusCode: 403 };
+      }
+    }
+
+    return {
+      success: true,
+      statusCode: 200,
+      message: "Payment already verified",
+      data: { planType: payment.planType },
+    };
+  }
+
+  // Verify HMAC signature using constant-time comparison
+  const isSignatureValid = verifyPaymentSignature(
+    razorpayOrderId,
+    razorpayPaymentId,
+    razorpaySignature,
+    keySecret
+  );
+
+  if (!isSignatureValid) {
+    return { success: false, error: "Invalid signature — payment verification failed", statusCode: 400 };
+  }
+
+  // Gateway API verification: status, captured, amount, currency, notes, ownership
+  const validation = await verifyAndValidatePaymentDetails({
+    payment,
+    submittedPaymentId: razorpayPaymentId,
+    submittedOrderId: razorpayOrderId,
+    authenticatedUser,
+    keyId,
+    keySecret,
+  });
+
+  if (!validation.valid) {
+    console.error("[Razorpay Verify Error]", validation.logMessage);
+    return { success: false, error: validation.error, statusCode: validation.statusCode };
+  }
+
+  const planType = payment.planType;
+  try {
+    const { claimed } = await fulfillPayment(
+      payment.id,
+      validation.orderOwner,
+      { razorpayPaymentId, razorpaySignature }
+    );
+    if (!claimed) {
+      return {
+        success: true,
+        statusCode: 200,
+        message: "Payment already verified",
+        data: { planType },
+      };
+    }
+  } catch (err) {
+    console.error("[Payment Fulfillment Error]", err);
+    return {
+      success: false,
+      statusCode: 500,
+      error: "Could not activate your plan. Contact support.",
+    };
+  }
+
+  if (planType && isCentrePlanKey(planType)) {
+    const centrePlan = CENTRE_PLANS[planType];
+    return {
+      success: true,
+      statusCode: 200,
+      message: `${centrePlan?.label || planType} activated for your centre`,
+      data: { planType, label: centrePlan?.label, daysGranted: centrePlan?.days, isCentrePlan: true },
+    };
+  }
+
+  const plan = planType ? MODULE_PRICING[planType] : null;
+  return {
+    success: true,
+    statusCode: 200,
+    message: `Access granted for ${plan?.label || planType}`,
+    data: { planType, label: plan?.label, daysGranted: plan?.days, isCentrePlan: false },
+  };
 }

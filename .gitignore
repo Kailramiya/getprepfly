@@ -48,4 +48,6 @@ yarn-debug.log*
 *.orig.*
 
 # misc
+data/
+
 coverage/

@@ -5,6 +5,7 @@ import {
   verifyWebhookSignature,
   fetchRazorpayOrder,
   validateWebhookPayment,
+  recordPaymentFailure,
 } from "@/lib/razorpay-verification";
 
 // POST /api/payments/webhook — Razorpay server-side webhook
@@ -33,35 +34,8 @@ export async function POST(req: NextRequest) {
   // Handle gateway-confirmed payment failure from Razorpay
   if (event.event === "payment.failed") {
     const paymentEntity = event.payload?.payment?.entity;
-    if (!paymentEntity?.order_id) {
-      return NextResponse.json({ status: "ignored: no order id" });
-    }
-
-    const payment = await db.payment.findUnique({
-      where: { razorpayOrderId: paymentEntity.order_id },
-    });
-
-    if (!payment) {
-      return NextResponse.json({ status: "ignored: order not found" });
-    }
-
-    // CRITICAL: An older failure event must NEVER overwrite an already captured/successful payment.
-    if (payment.status === "SUCCESS") {
-      return NextResponse.json({ status: "ignored: payment already successful" });
-    }
-
-    // If local payment was already associated with a different successful payment ID, ignore failure
-    if (payment.razorpayPaymentId && payment.razorpayPaymentId !== paymentEntity.id) {
-      return NextResponse.json({ status: "ignored: different attempt" });
-    }
-
-    // Only update if currently PENDING
-    await db.payment.updateMany({
-      where: { id: payment.id, status: "PENDING" },
-      data: { status: "FAILED" },
-    });
-
-    return NextResponse.json({ status: "recorded failure" });
+    const failureResult = await recordPaymentFailure(paymentEntity, db);
+    return NextResponse.json({ status: failureResult.status });
   }
 
   if (event.event !== "payment.captured") {
