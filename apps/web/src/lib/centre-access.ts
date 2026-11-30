@@ -31,18 +31,28 @@ export async function getCentreActiveSeats(centreId: string, client: DbClient = 
 /**
  * Runs `fn` inside a transaction holding a Postgres advisory lock scoped to
  * this centre, so concurrent seat-granting requests for the same centre
- * (invite, import, bulk-renew, renew) can't interleave between "how many
+ * (invite, import, bulk-renew, renew, registration) can't interleave between "how many
  * seats are free" and the write that consumes them — the TOCTOU race that
  * let two simultaneous requests both pass the limit check and both
  * succeed, exceeding maxStudents. All seat reads/writes inside `fn` must
  * use the transaction client it's given, not the top-level `db`.
+ *
+ * Supports passing an optional existingTx client to safely reuse an existing transaction.
  */
 export async function withCentreSeatLock<T>(
   centreId: string,
-  fn: (tx: Prisma.TransactionClient) => Promise<T>
+  fn: (tx: Prisma.TransactionClient) => Promise<T>,
+  existingTx?: Prisma.TransactionClient
 ): Promise<T> {
-  return db.$transaction(async (tx) => {
-    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${centreId}))`;
-    return fn(tx);
-  });
+  if (existingTx) {
+    await existingTx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${centreId}))`;
+    return fn(existingTx);
+  }
+  return db.$transaction(
+    async (tx) => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${centreId}))`;
+      return fn(tx);
+    },
+    { maxWait: 10000, timeout: 15000 }
+  );
 }

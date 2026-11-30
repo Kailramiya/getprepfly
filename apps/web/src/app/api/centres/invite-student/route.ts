@@ -72,10 +72,14 @@ export async function POST(req: NextRequest) {
     // check-then-grant as two separate statements let two concurrent requests
     // both pass the check and both succeed, exceeding maxStudents.
     const result = await withCentreSeatLock(centreId, async (tx) => {
-      if (latestSub && latestSub.maxStudents !== -1) {
+      const sub = await tx.centreSubscription.findFirst({
+        where: { centreId, status: "ACTIVE" },
+        orderBy: { createdAt: "desc" },
+      });
+      if (sub && sub.maxStudents !== -1) {
         const activeSeats = await getCentreActiveSeats(centreId, tx);
-        if (activeSeats >= latestSub.maxStudents) {
-          return { ok: false as const };
+        if (activeSeats >= sub.maxStudents) {
+          return { ok: false as const, maxStudents: sub.maxStudents, planName: sub.planName };
         }
       }
       await tx.user.update({ where: { id: existingUser.id }, data: { centreId } });
@@ -83,9 +87,11 @@ export async function POST(req: NextRequest) {
       return { ok: true as const };
     });
     if (!result.ok) {
+      const planName = (result as any).planName || latestSub?.planName || "plan";
+      const maxStudents = (result as any).maxStudents ?? latestSub?.maxStudents;
       return NextResponse.json({
         success: false,
-        error: `Seat limit reached. Your ${latestSub!.planName} allows ${latestSub!.maxStudents} students. Upgrade to add more.`,
+        error: `Seat limit reached. Your ${planName} allows ${maxStudents} students. Upgrade to add more.`,
       }, { status: 403 });
     }
 

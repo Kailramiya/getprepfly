@@ -109,9 +109,13 @@ export async function POST(req: NextRequest) {
         // another request (a concurrent invite/import/renew) for this same
         // centre could otherwise interleave between the check and the grant.
         const result = await withCentreSeatLock(centreId, async (tx) => {
-          if (latestSub && latestSub.maxStudents !== -1) {
+          const sub = await tx.centreSubscription.findFirst({
+            where: { centreId, status: "ACTIVE" },
+            orderBy: { createdAt: "desc" },
+          });
+          if (sub && sub.maxStudents !== -1) {
             const activeSeats = await getCentreActiveSeats(centreId, tx);
-            if (activeSeats >= latestSub.maxStudents) return { ok: false as const };
+            if (activeSeats >= sub.maxStudents) return { ok: false as const };
           }
           await tx.user.update({ where: { id: existingUser.id }, data: { centreId } });
           await grantCentreSeat(centreId, existingUser.id, tx);
