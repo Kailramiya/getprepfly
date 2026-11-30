@@ -18,6 +18,22 @@ type SessionUser = {
 let testUserOverride: SessionUser | null = null;
 const testUserStorage = new AsyncLocalStorage<SessionUser>();
 
+let passwordUpdateFailureHook: (() => void) | null = null;
+
+/**
+ * Narrow test seam for integration tests to inject an intentional failure during password update.
+ * Strictly disabled when NODE_ENV is production.
+ */
+export function __setPasswordUpdateFailureHook(hook: (() => void) | null) {
+  if (process.env.NODE_ENV === "production") return;
+  passwordUpdateFailureHook = hook;
+}
+
+export function __getPasswordUpdateFailureHook(): (() => void) | null {
+  if (process.env.NODE_ENV === "production") return null;
+  return passwordUpdateFailureHook;
+}
+
 /**
  * Narrow test seam for integration tests to inject an authenticated caller.
  * Strictly disabled when NODE_ENV is production.
