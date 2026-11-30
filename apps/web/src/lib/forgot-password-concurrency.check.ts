@@ -55,6 +55,26 @@ function normalizePath(p: string): string {
   return path.resolve(p).replace(/\\/g, "/").toLowerCase();
 }
 
+/**
+ * Platform-appropriate check to verify whether a process with the given PID is actively running.
+ * Uses process.kill(pid, 0) which tests for process existence without sending an actual terminating signal.
+ * - If process exists and current user has permission: returns true.
+ * - If process exists but permission denied (EPERM): returns true (process is alive).
+ * - If process does not exist (ESRCH): returns false (process has exited).
+ */
+function isProcessAlive(pid: number | undefined | null): boolean {
+  if (!pid || typeof pid !== "number" || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err: any) {
+    if (err && err.code === "EPERM") {
+      return true;
+    }
+    return false;
+  }
+}
+
 function checkPortOccupied(port: number): Promise<boolean> {
   return new Promise((resolve) => {
     const socket = new net.Socket();
@@ -569,6 +589,8 @@ async function run() {
     if (pgInstance) {
       try {
         console.log("Stopping isolated ephemeral PostgreSQL...");
+        const pgPid = pgInstance.process?.pid;
+
         const windowsPgCtl = path.resolve("node_modules/@embedded-postgres/windows-x64/native/bin/pg_ctl.exe");
         if (fs.existsSync(windowsPgCtl)) {
           try {
@@ -584,38 +606,63 @@ async function run() {
           }
         }
 
-        // Check if port or process is still alive. If still alive, terminate via fallback.
-        let stillAlive = await checkPortOccupied(LOCAL_PG_PORT);
-        if (stillAlive && pgInstance.process && !pgInstance.process.killed) {
-          console.warn("PostgreSQL process still active after stop command. Invoking fallback termination...");
+        // Check both port occupancy and process aliveness.
+        // If either the port is still occupied or the owned process is still running, attempt termination.
+        let isPortActive = await checkPortOccupied(LOCAL_PG_PORT);
+        let isProcAlive = isProcessAlive(pgPid);
+
+        if ((isPortActive || isProcAlive) && pgPid) {
+          console.warn(`PostgreSQL still active after stop command (portActive: ${isPortActive}, procAlive: ${isProcAlive}, pid: ${pgPid}). Invoking fallback termination...`);
           try {
             if (process.platform === "win32") {
-              execSync(`taskkill /PID ${pgInstance.process.pid} /T /F`, { stdio: "pipe" });
+              execSync(`taskkill /PID ${pgPid} /T /F`, { stdio: "pipe" });
             } else {
-              pgInstance.process.kill("SIGKILL");
+              process.kill(pgPid, "SIGKILL");
             }
           } catch (killErr) {
             console.warn("Fallback process termination encountered error:", killErr);
           }
         }
 
-        // Wait until the process / port has actually exited
+        // Wait and poll until BOTH:
+        // 1. The test PostgreSQL port is no longer accepting connections.
+        // 2. The owned PostgreSQL process has actually exited (isProcessAlive returns false).
         const waitExitStart = Date.now();
-        while (Date.now() - waitExitStart < 5000) {
-          const isPortActive = await checkPortOccupied(LOCAL_PG_PORT);
-          if (!isPortActive) {
+        const timeoutMs = 8000;
+        let lastProcAlive = isProcessAlive(pgPid);
+        let lastPortActive = await checkPortOccupied(LOCAL_PG_PORT);
+
+        while (Date.now() - waitExitStart < timeoutMs) {
+          lastPortActive = await checkPortOccupied(LOCAL_PG_PORT);
+          lastProcAlive = isProcessAlive(pgPid);
+
+          if (!lastPortActive && !lastProcAlive) {
             postgresConfirmedStopped = true;
             break;
           }
+
+          // If still alive after 2 seconds of polling, re-attempt termination
+          if ((lastPortActive || lastProcAlive) && pgPid && (Date.now() - waitExitStart > 2000)) {
+            try {
+              if (process.platform === "win32") {
+                execSync(`taskkill /PID ${pgPid} /T /F`, { stdio: "pipe" });
+              } else {
+                process.kill(pgPid, "SIGKILL");
+              }
+            } catch {}
+          }
+
           await new Promise((r) => setTimeout(r, 150));
         }
 
         if (postgresConfirmedStopped) {
           // Give OS file handles a brief moment to release
           await new Promise((r) => setTimeout(r, 400));
-          console.log("Isolated PostgreSQL stopped and confirmed exited.");
+          console.log(`Isolated PostgreSQL stopped and confirmed exited (pid: ${pgPid ?? "n/a"}, port: ${LOCAL_PG_PORT}).`);
         } else {
-          const unconfirmedErr = new Error(`Cleanup warning: PostgreSQL process on port ${LOCAL_PG_PORT} could not be confirmed stopped.`);
+          const unconfirmedErr = new Error(
+            `Cleanup warning: PostgreSQL process (pid: ${pgPid ?? "unknown"}, port: ${LOCAL_PG_PORT}) could not be confirmed stopped (portActive: ${lastPortActive}, procAlive: ${lastProcAlive}).`
+          );
           console.error(unconfirmedErr.message);
           cleanupErrors.push(unconfirmedErr);
         }
